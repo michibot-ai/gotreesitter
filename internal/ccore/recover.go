@@ -225,6 +225,14 @@ func (p *Parser) handleError(version int, lookahead Handle) {
 
 // C/parser.c:1225 ts_parser__recover_to_state.
 func (p *Parser) recoverToState(version int, depth uint32, goal uint16) bool {
+	// A pop that cannot land on the goal state only halts this head; it builds
+	// no error tree, so the buffers the full pop would build are not needed.
+	// This keeps the stack walk, the version set and the halt identical while
+	// skipping the slice construction (part2-9 variant A-recover).
+	if !p.iterReachesState(version, depth, goal) {
+		p.heads[version].status = headHalted
+		return false
+	}
 	// The pop's slices live in the stack's slice array, which
 	// ts_stack_pop_error reuses; C only overwrites entries it has already
 	// read, so working on a copy is equivalent.

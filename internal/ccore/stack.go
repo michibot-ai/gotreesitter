@@ -454,6 +454,59 @@ func (p *Parser) iter(version int, mode int, goal uint32) []stackSlice {
 	return p.slices
 }
 
+// iterReachesState reports whether iter(version, popCount, depth) would produce
+// a slice whose node has the goal state, without building any subtree buffer.
+// recoverToState uses it to answer "no version can resume at this goal" without
+// paying for the pop: in that case the call only halts the versions the pop
+// would have created, and no error tree is built. The walk mirrors iter's
+// traversal of the graph-structured stack one link at a time, including the
+// extra links of a node shared by several stacks.
+func (p *Parser) iterReachesState(version int, depth uint32, goal uint16) bool {
+	type walk struct {
+		node  int32
+		count uint32
+	}
+	var stack [maxIteratorCount]walk
+	n := 0
+	stack[0] = walk{node: p.heads[version].node}
+	n = 1
+	for n > 0 {
+		n--
+		it := stack[n]
+		pop := it.count == depth
+		stop := pop || p.nodes[it.node].linkCount == 0
+		if pop && p.nodes[it.node].state == goal {
+			return true
+		}
+		if stop {
+			continue
+		}
+		lc := int(p.nodes[it.node].linkCount)
+		for j := 0; j < lc; j++ {
+			var link stackLink
+			if j == lc-1 {
+				nd := &p.nodes[it.node]
+				link = stackLink{sub: nd.link0Sub, node: nd.link0Node, pending: nd.link0Pend}
+			} else {
+				link = p.linkPool[p.nodes[it.node].extraLinks-1][j]
+			}
+			next := walk{node: link.node, count: it.count}
+			if link.sub != 0 {
+				if !p.extra(link.sub) {
+					next.count++
+				}
+			} else {
+				next.count++
+			}
+			if n < len(stack) {
+				stack[n] = next
+				n++
+			}
+		}
+	}
+	return false
+}
+
 func (p *Parser) push(version int, sub Handle, pending bool, state uint16) { // C/stack.c ts_stack_push
 	h := &p.heads[version]
 	n := p.nodeNew(h.node, sub, pending, state)
