@@ -1,0 +1,426 @@
+package admission_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/gotreesitter/internal/benchfixtures"
+	"github.com/odvcencio/gotreesitter/internal/ccore/bind"
+)
+
+// compactT3RouteEqualityWitnessManifestPath holds the committed C-oracle
+// witness manifest used to seed the fuzz corpus alongside real-corpus fixtures.
+const compactT3RouteEqualityWitnessManifestPath = "cgo_harness/testdata/compact_t3_oracle_witnesses_v2.json"
+
+type routeEqualityWitnessManifest struct {
+	Witnesses []routeEqualityWitness `json:"witnesses"`
+}
+
+type routeEqualityWitness struct {
+	ID         string `json:"id"`
+	Language   string `json:"language"`
+	SourceUTF8 string `json:"source_utf8"`
+}
+
+func loadRouteEqualityWitnesses(t testing.TB) map[string]routeEqualityWitness {
+	t.Helper()
+	raw, err := os.ReadFile(repoRootPath(filepath.FromSlash(compactT3RouteEqualityWitnessManifestPath)))
+	if err != nil {
+		t.Fatalf("read witness manifest: %v", err)
+	}
+	var manifest routeEqualityWitnessManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("decode witness manifest: %v", err)
+	}
+	byID := make(map[string]routeEqualityWitness, len(manifest.Witnesses))
+	for _, w := range manifest.Witnesses {
+		byID[w.ID] = w
+	}
+	return byID
+}
+
+// routeEqualityFuzzLanguages is the curated language set this fuzzer drives.
+// The fuzz language-selector byte indexes into this slice (modulo its
+// length), so its order is part of the corpus contract: changing it changes
+// which language a committed seed exercises.
+var routeEqualityFuzzLanguages = []string{
+	"go",
+	"javascript",
+	"html",
+	"swift",
+	"python",
+	"bash",
+	"erlang",
+	"haskell",
+	"rust",
+}
+
+// admissionRouteEqualityLanguage bundles one curated language with a reusable
+// default Parser (matching FuzzGoParseDoesNotPanic's convention in
+// roottest/parse/fuzz_parser_test.go).
+type admissionRouteEqualityLanguage struct {
+	name   string
+	lang   *gts.Language
+	parser *gts.Parser
+}
+
+// routeEqualityFuzzMaxInputBytes bounds every fuzz input to stay well below
+// multi-second wrong-grammar GLR blowups that could trigger Go's fuzz hang
+// detector.
+const routeEqualityFuzzMaxInputBytes = 4096
+
+// FuzzAdmissionRouteEquality enforces the v1 parser invariants across curated
+// grammars seeded with canonical fixtures and committed C-oracle witnesses.
+// When the certified core serves a parse (read from bind.RouteCounters), it
+// enforces the full v1 invariant gate: no panic, root covers input or stop
+// reason explains the gap, an ERROR root implies HasError(), and an
+// incremental reparse after one deterministic edit equals a fresh parse (D8).
+// For grammars not yet served by the certified core (or when the core
+// declines), it enforces the no-panic, ERROR=>HasError, and root-coverage
+// invariants on the default route.
+func FuzzAdmissionRouteEquality(f *testing.F) {
+	f.Cleanup(func() { grammars.PurgeEmbeddedLanguageCache() })
+
+	languages := make([]admissionRouteEqualityLanguage, len(routeEqualityFuzzLanguages))
+	for i, name := range routeEqualityFuzzLanguages {
+		entry := grammars.DetectLanguageByName(name)
+		if entry == nil {
+			f.Fatalf("curated route-equality language %q is not registered", name)
+		}
+		lang := entry.Language()
+		if lang == nil {
+			f.Fatalf("curated route-equality language %q resolved a nil Language", name)
+		}
+		if support := grammars.EvaluateParseSupport(*entry, lang); support.Backend != grammars.ParseBackendDFA {
+			f.Fatalf("curated route-equality language %q is not DFA-routable (backend=%s reason=%s); Parser.Parse cannot serve it",
+				name, support.Backend, support.Reason)
+		}
+
+		languages[i] = admissionRouteEqualityLanguage{
+			name:   name,
+			lang:   lang,
+			parser: gts.NewParser(lang),
+		}
+	}
+
+	seedAdmissionRouteEqualityCorpus(f, languages)
+
+	f.Fuzz(func(t *testing.T, src []byte, langSel byte) {
+		if len(src) >= routeEqualityFuzzMaxInputBytes {
+			t.Skip("input at or above the fuzz latency safety cap")
+		}
+		lp := languages[int(langSel)%len(languages)]
+		exerciseAdmissionRouteEquality(t, lp, src)
+	})
+}
+
+// FuzzJavaScriptAdmissionRouteEquality keeps live recovery and incremental
+// invariant mutations on JavaScript, served by the certified core.
+func FuzzJavaScriptAdmissionRouteEquality(f *testing.F) {
+	f.Cleanup(func() { grammars.PurgeEmbeddedLanguageCache() })
+	entry := grammars.DetectLanguageByName("javascript")
+	if entry == nil {
+		f.Fatal("JavaScript is not registered")
+	}
+	lang := entry.Language()
+	if lang == nil {
+		f.Fatal("JavaScript resolved a nil Language")
+	}
+	if support := grammars.EvaluateParseSupport(*entry, lang); support.Backend != grammars.ParseBackendDFA {
+		f.Fatalf("JavaScript is not DFA-routable: backend=%s reason=%s", support.Backend, support.Reason)
+	}
+	lp := admissionRouteEqualityLanguage{
+		name:   "javascript",
+		lang:   lang,
+		parser: gts.NewParser(lang),
+	}
+
+	f.Add([]byte(grammars.ParseSmokeSample("javascript")))
+	witnesses := loadRouteEqualityWitnesses(f)
+	ids := make([]string, 0, len(witnesses))
+	for id, witness := range witnesses {
+		if witness.Language == "javascript" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		f.Add([]byte(witnesses[id].SourceUTF8))
+	}
+	f.Add([]byte("function A(){A000000} # 0"))
+	f.Add([]byte("a; # ; b"))
+	f.Add([]byte("function f(, b) { return a + b; }"))
+	f.Add([]byte("const x = a ? b :;c;"))
+	// Nightly input of 27 Nov 2026 (#1800): the core follows pinned C.
+	f.Add([]byte("function A!0{A"))
+
+	f.Fuzz(func(t *testing.T, src []byte) {
+		if len(src) >= routeEqualityFuzzMaxInputBytes {
+			t.Skip("input at or above the fuzz latency safety cap")
+		}
+		exerciseAdmissionRouteEquality(t, lp, src)
+	})
+}
+
+func exerciseAdmissionRouteEquality(t *testing.T, lp admissionRouteEqualityLanguage, src []byte) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panic during invariant fuzz (lang=%s bytes=%d): %v\ninput=%s",
+				lp.name, len(src), r, previewRouteEqualityInput(src))
+		}
+	}()
+
+	_, coreBefore, _ := bind.RouteCounters()
+	tree, err := lp.parser.Parse(src)
+	if err != nil {
+		t.Fatalf("lang=%s Parse: %v (input=%s)", lp.name, err, previewRouteEqualityInput(src))
+	}
+	if tree == nil {
+		t.Fatalf("lang=%s Parse returned a nil tree with no error (input=%s)", lp.name, previewRouteEqualityInput(src))
+	}
+	defer tree.Release()
+
+	if _, coreAfter, _ := bind.RouteCounters(); coreAfter > coreBefore {
+		assertCoreServedInvariants(t, lp, src, tree)
+		return
+	}
+
+	assertBasicTreeInvariants(t, lp, src, tree)
+}
+
+func assertBasicTreeInvariants(t *testing.T, lp admissionRouteEqualityLanguage, src []byte, tree *gts.Tree) {
+	t.Helper()
+	root := tree.RootNode()
+	if root == nil {
+		if len(src) != 0 {
+			t.Fatalf("lang=%s bytes=%d returned a nil root for non-empty input (input=%s)", lp.name, len(src), previewRouteEqualityInput(src))
+		}
+		return
+	}
+	if root.IsError() && !root.HasError() {
+		t.Fatalf("lang=%s bytes=%d ERROR root without HasError (input=%s)", lp.name, len(src), previewRouteEqualityInput(src))
+	}
+	if int(root.EndByte()) != len(src) && !coreStopExplainsGap(tree) {
+		t.Fatalf("lang=%s bytes=%d root ends at byte %d with stop reason %s, which does not explain the gap (input=%s)",
+			lp.name, len(src), root.EndByte(), tree.ParseStopReason(), previewRouteEqualityInput(src))
+	}
+}
+
+// assertCoreServedInvariants checks the v1 invariants (docs/v1-design.md,
+// invariant gate) on a parse that the certified core served:
+//
+//  1. the root covers the input, or the stop reason explains the gap;
+//  2. an ERROR root implies HasError();
+//  3. an incremental reparse after one deterministic edit equals a fresh
+//     parse of the edited source (D8).
+//
+// The caller has already established that Parse returned without a panic.
+func assertCoreServedInvariants(t *testing.T, lp admissionRouteEqualityLanguage, src []byte, tree *gts.Tree) {
+	t.Helper()
+	assertBasicTreeInvariants(t, lp, src, tree)
+	if tree.RootNode() == nil {
+		return
+	}
+
+	edited, edit := routeEqualityDeterministicEdit(src)
+	tree.Edit(edit)
+	incremental, err := lp.parser.ParseIncremental(edited, tree)
+	if err != nil || incremental == nil {
+		t.Fatalf("lang=%s incremental reparse: tree=%v err=%v (input=%s)", lp.name, incremental != nil, err, previewRouteEqualityInput(src))
+	}
+	defer incremental.Release()
+	fresh, err := lp.parser.Parse(edited)
+	if err != nil || fresh == nil {
+		t.Fatalf("lang=%s fresh parse of edited source: tree=%v err=%v (input=%s)", lp.name, fresh != nil, err, previewRouteEqualityInput(src))
+	}
+	defer fresh.Release()
+	ir, fr := incremental.RootNode(), fresh.RootNode()
+	if (ir == nil) != (fr == nil) {
+		t.Fatalf("lang=%s incremental root nilness differs from fresh after edit %+v (input=%s)", lp.name, edit, previewRouteEqualityInput(src))
+	}
+	if ir == nil {
+		return
+	}
+	if ir.HasError() != fr.HasError() {
+		t.Fatalf("lang=%s HasError incremental=%t fresh=%t after edit %+v (input=%s)",
+			lp.name, ir.HasError(), fr.HasError(), edit, previewRouteEqualityInput(src))
+	}
+	if diff := routeEqualityFirstDivergence(ir, fr, lp.lang, "root"); diff != "" {
+		t.Fatalf("lang=%s incremental differs from fresh after edit %+v: %s (input=%s)", lp.name, edit, diff, previewRouteEqualityInput(src))
+	}
+}
+
+// coreStopExplainsGap reports whether the parse recorded a reason for ending
+// before the end of the input.
+func coreStopExplainsGap(tree *gts.Tree) bool {
+	if tree.ParseStoppedEarly() || tree.ParseRuntime().Truncated {
+		return true
+	}
+	switch tree.ParseStopReason() {
+	case gts.ParseStopNone, gts.ParseStopAccepted:
+		return false
+	}
+	return true
+}
+
+// routeEqualityDeterministicEdit inserts one byte, '0', at a position that
+// depends only on the input, and returns the edited source with its edit.
+func routeEqualityDeterministicEdit(src []byte) ([]byte, gts.InputEdit) {
+	sum := 0
+	for _, b := range src {
+		sum += int(b)
+	}
+	pos := sum % (len(src) + 1)
+	pointAt := func(b []byte, n int) gts.Point {
+		var p gts.Point
+		for _, c := range b[:n] {
+			if c == '\n' {
+				p.Row++
+				p.Column = 0
+			} else {
+				p.Column++
+			}
+		}
+		return p
+	}
+	start := pointAt(src, pos)
+	edited := make([]byte, 0, len(src)+1)
+	edited = append(edited, src[:pos]...)
+	edited = append(edited, '0')
+	edited = append(edited, src[pos:]...)
+	return edited, gts.InputEdit{
+		StartByte:   uint32(pos),
+		OldEndByte:  uint32(pos),
+		NewEndByte:  uint32(pos + 1),
+		StartPoint:  start,
+		OldEndPoint: start,
+		NewEndPoint: pointAt(edited, pos+1),
+	}
+}
+
+// seedAdmissionRouteEqualityCorpus seeds the corpus with the committed
+// C-oracle witness manifest, the four canonical Go fixtures (trimmed below
+// routeEqualityFuzzMaxInputBytes), one smoke snippet per curated language, an
+// empty-source edge case, and pinned regression inputs.
+func seedAdmissionRouteEqualityCorpus(f *testing.F, languages []admissionRouteEqualityLanguage) {
+	f.Helper()
+
+	langIndex := make(map[string]byte, len(languages))
+	for i, lp := range languages {
+		langIndex[lp.name] = byte(i)
+	}
+
+	// Empty source: Parse's documented nil-root edge case.
+	f.Add([]byte{}, langIndex["go"])
+
+	// One smoke snippet per curated language.
+	for _, name := range routeEqualityFuzzLanguages {
+		f.Add([]byte(grammars.ParseSmokeSample(name)), langIndex[name])
+	}
+
+	// The four canonical Go full-parse fixtures, heads trimmed below the
+	// latency safety cap so every seed executes.
+	fixtures, err := benchfixtures.LoadGoFullParseFixtures()
+	if err != nil {
+		f.Fatalf("load canonical Go fixtures: %v", err)
+	}
+	for _, lf := range fixtures {
+		src := lf.Source
+		if len(src) >= routeEqualityFuzzMaxInputBytes {
+			src = append([]byte(nil), src[:routeEqualityFuzzMaxInputBytes-1]...)
+		}
+		f.Add(src, langIndex["go"])
+	}
+
+	// All 20 C-oracle adjudication witnesses (HTML, JavaScript, Swift).
+	witnesses := loadRouteEqualityWitnesses(f)
+	ids := make([]string, 0, len(witnesses))
+	for id := range witnesses {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		w := witnesses[id]
+		idx, ok := langIndex[w.Language]
+		if !ok {
+			f.Fatalf("witness %q language %q is outside the curated route-equality language set", id, w.Language)
+		}
+		f.Add([]byte(w.SourceUTF8), idx)
+	}
+
+	// Pinned regression witnesses across curated grammars.
+	f.Add([]byte("function A(){A000000} # 0"), langIndex["javascript"])
+	f.Add([]byte("a; # ; b"), langIndex["javascript"])
+	f.Add([]byte("<html> & <body>Hello</body></html>"), langIndex["html"])
+	f.Add([]byte("e \\ cho hi"), langIndex["bash"])
+	f.Add([]byte(" 0%0>>"), langIndex["swift"])
+	f.Add([]byte("0>>"), langIndex["swift"])
+	f.Add([]byte("000\"0A!A \"A\"=0:A0!)A\"0%0000"), langIndex["erlang"])
+	f.Add([]byte("000\"0A!A \"A\"=0:A0!)A\"0%0000\n"), langIndex["erlang"])
+	f.Add([]byte("0A"), langIndex["python"])
+	f.Add([]byte("function A!0{A"), langIndex["javascript"])
+	f.Add([]byte("0)0A"), langIndex["bash"])
+}
+
+// routeEqualityFirstDivergence walks two trees together in preorder and
+// returns a description of the first mismatch in type, byte span, point span,
+// field name, or flags -- or "" when every node agrees.
+func routeEqualityFirstDivergence(a, b *gts.Node, lang *gts.Language, path string) string {
+	if a == nil || b == nil {
+		if a == nil && b == nil {
+			return ""
+		}
+		return fmt.Sprintf("%s nil left=%t right=%t", path, a == nil, b == nil)
+	}
+	if a.Type(lang) != b.Type(lang) ||
+		a.StartByte() != b.StartByte() ||
+		a.EndByte() != b.EndByte() ||
+		a.StartPoint() != b.StartPoint() ||
+		a.EndPoint() != b.EndPoint() ||
+		a.IsNamed() != b.IsNamed() ||
+		a.IsExtra() != b.IsExtra() ||
+		a.IsMissing() != b.IsMissing() ||
+		a.IsError() != b.IsError() ||
+		a.ChildCount() != b.ChildCount() {
+		return fmt.Sprintf(
+			"%s left=%s[%d:%d] named=%t extra=%t missing=%t error=%t children=%d right=%s[%d:%d] named=%t extra=%t missing=%t error=%t children=%d",
+			path,
+			a.Type(lang), a.StartByte(), a.EndByte(),
+			a.IsNamed(), a.IsExtra(), a.IsMissing(), a.IsError(), a.ChildCount(),
+			b.Type(lang), b.StartByte(), b.EndByte(),
+			b.IsNamed(), b.IsExtra(), b.IsMissing(), b.IsError(), b.ChildCount(),
+		)
+	}
+	if a.HasError() != b.HasError() {
+		return fmt.Sprintf("%s has_error left=%t right=%t", path, a.HasError(), b.HasError())
+	}
+	for i := 0; i < a.ChildCount(); i++ {
+		leftField := a.FieldNameForChild(i, lang)
+		rightField := b.FieldNameForChild(i, lang)
+		if leftField != rightField {
+			return fmt.Sprintf("%s/%d field left=%q right=%q", path, i, leftField, rightField)
+		}
+		childPath := fmt.Sprintf("%s/%s[%d]", path, a.Child(i).Type(lang), i)
+		if diff := routeEqualityFirstDivergence(a.Child(i), b.Child(i), lang, childPath); diff != "" {
+			return diff
+		}
+	}
+	return ""
+}
+
+// previewRouteEqualityInput renders a fuzz input as a bounded, safely quoted
+// string for failure messages.
+func previewRouteEqualityInput(src []byte) string {
+	const maxPreviewBytes = 200
+	if len(src) > maxPreviewBytes {
+		src = src[:maxPreviewBytes]
+	}
+	return fmt.Sprintf("%q", src)
+}

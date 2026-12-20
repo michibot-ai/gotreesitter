@@ -1,0 +1,342 @@
+package parse_test
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/gotreesitter/internal/benchfixtures"
+)
+
+// newProductionBig3Parser returns a parser pinned to the production route.
+// These incremental-correctness tests compare production incremental reparse
+// against production fresh parse and observe production-engine reuse profiles.
+// The base and fresh parses stay on production so these tests isolate that
+// engine. Compact scanner-checkpoint reuse is covered by the tagged Stage 5
+// suite.
+func newProductionBig3Parser(lang *gotreesitter.Language) *gotreesitter.Parser {
+	p := gotreesitter.NewParser(lang)
+	return p
+}
+
+type pythonTestIncrementalReuseScanner struct{ gotreesitter.ExternalScanner }
+
+func (pythonTestIncrementalReuseScanner) SupportsIncrementalReuse() bool { return true }
+
+func (pythonTestIncrementalReuseScanner) UsesExternalScannerCheckpoints() bool { return true }
+
+func (pythonTestIncrementalReuseScanner) PreservesStateOnScanFailure() bool { return true }
+
+func pythonLanguageWithTestIncrementalScannerReuse() *gotreesitter.Language {
+	base := grammars.PythonLanguage()
+	src := reflect.ValueOf(base).Elem()
+	dst := reflect.New(src.Type()).Elem()
+	for i := 0; i < src.NumField(); i++ {
+		if src.Type().Field(i).IsExported() {
+			dst.Field(i).Set(src.Field(i))
+		}
+	}
+	clone := dst.Addr().Interface().(*gotreesitter.Language)
+	clone.ExternalScanner = pythonTestIncrementalReuseScanner{ExternalScanner: base.ExternalScanner}
+	return clone
+}
+
+func TestPythonIncrementalSingleByteDeleteSweepMatchesFresh(t *testing.T) {
+	// Five consecutive from-imports are the smallest stable shape found from
+	// the cloud-init schema.py witness. Before the incremental conflict-fold
+	// fix, deleting the final byte of "import" in the fifth line silently
+	// produced six root children incrementally and five from a fresh parse.
+	source := []byte("from contextlib import suppress\n" +
+		"from copy import deepcopy\n" +
+		"from enum import Enum\n" +
+		"from errno import EACCES\n" +
+		"from functools import partial\n")
+	// This witness carries no indentation state, so enable scanner reuse in the
+	// test to exercise the conflict-fold path even while production Python
+	// scanner checkpoint reuse remains conservatively disabled.
+	lang := pythonLanguageWithTestIncrementalScannerReuse()
+
+	for offset := range source {
+		t.Run(fmt.Sprintf("delete_%03d", offset), func(t *testing.T) {
+			edited := make([]byte, 0, len(source)-1)
+			edited = append(edited, source[:offset]...)
+			edited = append(edited, source[offset+1:]...)
+
+			oldTree, err := newProductionBig3Parser(lang).Parse(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTree.Edit(gotreesitter.InputEdit{
+				StartByte:   uint32(offset),
+				OldEndByte:  uint32(offset + 1),
+				NewEndByte:  uint32(offset),
+				StartPoint:  pointForOffset(source, offset),
+				OldEndPoint: pointForOffset(source, offset+1),
+				NewEndPoint: pointForOffset(edited, offset),
+			})
+
+			incremental, _, err := newProductionBig3Parser(lang).ParseIncrementalProfiled(edited, oldTree)
+			if err != nil {
+				oldTree.Release()
+				t.Fatal(err)
+			}
+			fresh, err := newProductionBig3Parser(lang).Parse(edited)
+			if err != nil {
+				incremental.Release()
+				oldTree.Release()
+				t.Fatal(err)
+			}
+
+			requireCompleteParse(t, incremental, edited, lang, "incremental")
+			requireCompleteParse(t, fresh, edited, lang, "fresh")
+			incrementalInspection, err := benchfixtures.InspectGoTree(incremental.RootNode(), lang)
+			if err != nil {
+				t.Fatal(err)
+			}
+			freshInspection, err := benchfixtures.InspectGoTree(fresh.RootNode(), lang)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if incrementalInspection.SHA256 != freshInspection.SHA256 {
+				t.Fatalf("incremental/fresh deep tree mismatch after deleting byte %d (%q): incremental=%s fresh=%s", offset, source[offset], incrementalInspection.SHA256, freshInspection.SHA256)
+			}
+
+			fresh.Release()
+			incremental.Release()
+			oldTree.Release()
+		})
+	}
+}
+
+func TestPythonLengthChangingEditUsesDedentCheckpoints(t *testing.T) {
+	source, err := os.ReadFile(repoRootPath("cgo_harness", "corpus_structural", "python_sample.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const offset = 500
+	if source[offset] != 'n' {
+		t.Fatalf("locked Python DEDENT witness changed at byte %d: got %q, want n", offset, source[offset])
+	}
+	edited := append(append([]byte(nil), source[:offset]...), source[offset+1:]...)
+	lang := grammars.PythonLanguage()
+	oldTree, err := newProductionBig3Parser(lang).Parse(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldTree.Release()
+	oldTree.Edit(gotreesitter.InputEdit{
+		StartByte:   offset,
+		OldEndByte:  offset + 1,
+		NewEndByte:  offset,
+		StartPoint:  pointForOffset(source, offset),
+		OldEndPoint: pointForOffset(source, offset+1),
+		NewEndPoint: pointForOffset(edited, offset),
+	})
+
+	incremental, profile, err := newProductionBig3Parser(lang).ParseIncrementalProfiled(edited, oldTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer incremental.Release()
+	if profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "" || !profile.OldTreeReuseRoute {
+		t.Fatalf("Python length-changing edit did not use authenticated scanner reuse: %+v", profile)
+	}
+	if profile.ReusedSubtrees == 0 || profile.ReusedBytes == 0 {
+		t.Fatalf("Python length-changing edit did not preserve reuse: %+v", profile)
+	}
+
+	fresh, err := newProductionBig3Parser(lang).Parse(edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Release()
+	requireCompleteParse(t, incremental, edited, lang, "incremental")
+	requireCompleteParse(t, fresh, edited, lang, "fresh")
+	incrementalInspection, err := benchfixtures.InspectGoTree(incremental.RootNode(), lang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshInspection, err := benchfixtures.InspectGoTree(fresh.RootNode(), lang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if incrementalInspection.SHA256 != freshInspection.SHA256 {
+		t.Fatalf("Python authenticated incremental parse differs from fresh parse: incremental=%s fresh=%s", incrementalInspection.SHA256, freshInspection.SHA256)
+	}
+}
+
+func TestGoLanguageFixtureLengthChangeIncrementalMatchesFresh(t *testing.T) {
+	fixtures, err := benchfixtures.LoadGoFullParseFixtures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source []byte
+	for _, fixture := range fixtures {
+		if fixture.Fixture.ID == "language" {
+			source = fixture.Source
+			break
+		}
+	}
+	if source == nil {
+		t.Fatal("locked language fixture not found")
+	}
+
+	const start, oldEnd = 32063, 32068
+	oldText := []byte("T any")
+	newText := []byte("T comparable")
+	if got := source[start:oldEnd]; !bytes.Equal(got, oldText) {
+		t.Fatalf("locked edit source = %q, want %q", got, oldText)
+	}
+	edited := make([]byte, 0, len(source)+len(newText)-len(oldText))
+	edited = append(edited, source[:start]...)
+	edited = append(edited, newText...)
+	edited = append(edited, source[oldEnd:]...)
+
+	lang := grammars.GoLanguage()
+	t.Run("forward", func(t *testing.T) {
+		oldTree, err := newProductionBig3Parser(lang).Parse(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oldTree.Release()
+		oldTree.Edit(gotreesitter.InputEdit{
+			StartByte:   start,
+			OldEndByte:  oldEnd,
+			NewEndByte:  start + uint32(len(newText)),
+			StartPoint:  gotreesitter.Point{Row: 844, Column: 23},
+			OldEndPoint: gotreesitter.Point{Row: 844, Column: 28},
+			NewEndPoint: gotreesitter.Point{Row: 844, Column: 35},
+		})
+		incremental, _, err := newProductionBig3Parser(lang).ParseIncrementalProfiled(edited, oldTree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer incremental.Release()
+		fresh, err := newProductionBig3Parser(lang).Parse(edited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Release()
+		assertLockedIncrementalTreeMatchesFresh(t, lang, incremental, fresh, "d5af3b86c49049bf95e1ebf5a098a4194a3d17d08b233c5fb9e5bfd90e37c801")
+	})
+
+	t.Run("reverse", func(t *testing.T) {
+		oldTree, err := newProductionBig3Parser(lang).Parse(edited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oldTree.Release()
+		oldTree.Edit(gotreesitter.InputEdit{
+			StartByte:   start,
+			OldEndByte:  start + uint32(len(newText)),
+			NewEndByte:  oldEnd,
+			StartPoint:  gotreesitter.Point{Row: 844, Column: 23},
+			OldEndPoint: gotreesitter.Point{Row: 844, Column: 35},
+			NewEndPoint: gotreesitter.Point{Row: 844, Column: 28},
+		})
+		incremental, _, err := newProductionBig3Parser(lang).ParseIncrementalProfiled(source, oldTree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer incremental.Release()
+		fresh, err := newProductionBig3Parser(lang).Parse(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Release()
+		assertLockedIncrementalTreeMatchesFresh(t, lang, incremental, fresh, "583df223904fe414c33bba3b474c6557ecdb20e7f47e304b9a09bfcc2da44539")
+	})
+}
+
+func assertLockedIncrementalTreeMatchesFresh(t *testing.T, lang *gotreesitter.Language, incremental, fresh *gotreesitter.Tree, wantDigest string) {
+	t.Helper()
+	if incremental == nil || incremental.RootNode() == nil || fresh == nil || fresh.RootNode() == nil {
+		t.Fatal("nil incremental or fresh tree")
+	}
+	if incremental.RootNode().HasError() || fresh.RootNode().HasError() {
+		t.Fatalf("HasError incremental=%v fresh=%v", incremental.RootNode().HasError(), fresh.RootNode().HasError())
+	}
+	if incremental.RootNode().ChildCount() != 195 || fresh.RootNode().ChildCount() != 195 {
+		t.Fatalf("root child count incremental=%d fresh=%d want=195", incremental.RootNode().ChildCount(), fresh.RootNode().ChildCount())
+	}
+	incrementalInspection, err := benchfixtures.InspectGoTree(incremental.RootNode(), lang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshInspection, err := benchfixtures.InspectGoTree(fresh.RootNode(), lang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if incrementalInspection.SHA256 != freshInspection.SHA256 || freshInspection.SHA256 != wantDigest {
+		t.Fatalf("deep digest incremental=%s fresh=%s want=%s", incrementalInspection.SHA256, freshInspection.SHA256, wantDigest)
+	}
+}
+
+func TestBig3SyntheticIncrementalParsesStayComplete(t *testing.T) {
+	cases := []struct {
+		name   string
+		lang   func() *gotreesitter.Language
+		source func(int) []byte
+		marker string
+	}{
+		{
+			name:   "typescript",
+			lang:   grammars.TypescriptLanguage,
+			source: makeTypeScriptBenchmarkSource,
+			marker: "const v = ",
+		},
+		{
+			name:   "python",
+			lang:   grammars.PythonLanguage,
+			source: makePythonBenchmarkSource,
+			marker: "v = ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lang := tc.lang()
+			parser := gotreesitter.NewParser(lang)
+			src := tc.source(128)
+			sites := makeBenchmarkEditSites(src, tc.marker)
+			if len(sites) == 0 {
+				t.Fatalf("missing edit sites for marker %q", tc.marker)
+			}
+			site := sites[0]
+
+			oldTree, err := parser.Parse(src)
+			if err != nil {
+				t.Fatalf("initial parse failed: %v", err)
+			}
+			requireCompleteParse(t, oldTree, src, lang, "initial")
+			if oldTree.RootNode().HasError() {
+				t.Fatal("initial parse produced error root")
+			}
+
+			next := append([]byte(nil), src...)
+			toggleDigitAt(next, site.offset)
+			oldTree.Edit(gotreesitter.InputEdit{
+				StartByte:   uint32(site.offset),
+				OldEndByte:  uint32(site.offset + 1),
+				NewEndByte:  uint32(site.offset + 1),
+				StartPoint:  site.start,
+				OldEndPoint: site.end,
+				NewEndPoint: site.end,
+			})
+
+			newTree, err := parser.ParseIncremental(next, oldTree)
+			if err != nil {
+				t.Fatalf("incremental parse failed: %v", err)
+			}
+			requireCompleteParse(t, newTree, next, lang, "incremental")
+			if newTree.RootNode().HasError() {
+				t.Fatal("incremental parse produced error root")
+			}
+		})
+	}
+}
+

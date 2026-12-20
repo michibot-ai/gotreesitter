@@ -1,0 +1,3 @@
+# R6 baseline. Counts may only shrink; remove a row when its last use leaves.
+# prefixes: parser,glr,lexer,lex_,scanner,external_scanner,incremental,conflict,token_invariant,result_compat,ccore
+1	internal/grammarreceipt/receipt.go|compare-dynamic|language.Name

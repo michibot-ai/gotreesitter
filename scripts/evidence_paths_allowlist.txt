@@ -1,0 +1,3 @@
+# Existing files that scripts/check_evidence_paths.sh would otherwise reject.
+# One path per line, then " # reason". Entries may only be removed. Delete
+# each entry in the PR that deletes its file.

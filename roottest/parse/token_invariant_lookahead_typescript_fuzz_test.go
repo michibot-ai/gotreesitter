@@ -1,0 +1,94 @@
+package parse_test
+
+import (
+	"testing"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/gotreesitter/internal/benchfixtures"
+)
+
+// This target uses fresh legacy Go parsing, not locked C, as its oracle.
+func FuzzTokenInvariantTypeScriptNumericFreshParity(f *testing.F) {
+	contexts := [][2]string{
+		{"const n = ", ";\n"},
+		{"type N = Box<Box<", ">>;\n"},
+		{"foo<", ">(2);\n"},
+		{"const n = <number>", ";\n"},
+		{"const n = ", " >> 2;\n"},
+		{"class C { get x() { return ", "; } set x(v: number) {} }\n"},
+		{"const n = (", " as number);\n"},
+		{"type N = ", ";\n"},
+	}
+	language := grammars.TypescriptLanguage()
+	for _, seed := range []struct {
+		spelling                     string
+		context, offset, replacement uint8
+	}{
+		{"1", 0, 0, '2'}, {"1.5", 1, 2, '6'}, {"1e1", 2, 2, '2'},
+		{"0x1", 3, 2, '2'}, {"8", 4, 0, '9'}, {"0.5", 5, 2, '6'},
+		{"1_000", 6, 4, '1'}, {"0b1", 7, 2, '0'},
+		{"0b1", 0, 2, '2'}, {"1e1", 0, 2, '+'},
+	} {
+		f.Add([]byte(seed.spelling), seed.context, seed.offset, seed.replacement)
+	}
+	f.Fuzz(func(t *testing.T, spelling []byte, context, offset, replacement uint8) {
+		if len(spelling) == 0 || len(spelling) > 16 || int(offset) >= len(spelling) {
+			t.Skip("outside the bounded edit domain")
+		}
+		frame := contexts[int(context)%len(contexts)]
+		source := []byte(frame[0] + string(spelling) + frame[1])
+		position := len(frame[0]) + int(offset)
+		edited := append([]byte(nil), source...)
+		edited[position] = replacement
+		oracleParser := gts.NewParser(language)
+		initial, err := oracleParser.Parse(source)
+		if err != nil || initial == nil {
+			t.Fatalf("initial oracle: %v", err)
+		}
+		malformed := initial.RootNode().HasError()
+		initial.Release()
+		if malformed {
+			t.Skip("initial source is malformed")
+		}
+		fresh, err := oracleParser.Parse(edited)
+		if err != nil || fresh == nil {
+			t.Fatalf("fresh oracle: %v", err)
+		}
+		defer fresh.Release()
+		want, err := benchfixtures.InspectGoTree(fresh.RootNode(), language)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit := gts.InputEdit{
+			StartByte: uint32(position), OldEndByte: uint32(position + 1), NewEndByte: uint32(position + 1),
+			StartPoint: pointForOffset(source, position), OldEndPoint: pointForOffset(source, position+1), NewEndPoint: pointForOffset(edited, position+1),
+		}
+		parser := gts.NewParser(language)
+		old, err := parser.Parse(source)
+		if err != nil || old == nil {
+			t.Fatalf("initial: %v", err)
+		}
+		defer old.Release()
+		if old.RootNode().HasError() {
+			t.Fatalf("rejected clean initial source %q", source)
+		}
+		root := old.RootNode()
+		old.Edit(edit)
+		next, _, err := parser.ParseIncrementalProfiled(edited, old)
+		if err != nil || next == nil {
+			t.Fatalf("incremental: %v", err)
+		}
+		if next != old {
+			defer next.Release()
+		}
+		_ = root
+		actual, err := benchfixtures.InspectGoTree(next.RootNode(), language)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual.SHA256 != want.SHA256 {
+			t.Fatalf("source=%q edited=%q incremental=%s fresh=%s", source, edited, next.RootNode().SExpr(language), fresh.RootNode().SExpr(language))
+		}
+	})
+}

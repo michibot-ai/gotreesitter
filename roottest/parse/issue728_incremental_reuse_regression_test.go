@@ -1,0 +1,177 @@
+package parse_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"strings"
+	"testing"
+
+	gotreesitter "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+)
+
+type issue728ReuseCase struct {
+	name      string
+	lang      func() *gotreesitter.Language
+	source    func(int) []byte
+	marker    []byte
+	insert    byte
+	wantReuse bool
+}
+
+func TestIssue728IncrementalReuseMeasurement(t *testing.T) {
+	cases := []issue728ReuseCase{
+		{name: "css", lang: grammars.CssLanguage, source: issue728CSSSource, marker: []byte(".c"), insert: 'c', wantReuse: true},
+		{name: "scss", lang: grammars.ScssLanguage, source: issue728SCSSSource, marker: []byte(".c"), insert: 'c', wantReuse: true},
+		{name: "typescript", lang: grammars.TypescriptLanguage, source: issue728TypeScriptSource, marker: []byte("export function f"), insert: 'f', wantReuse: true},
+		{name: "tsx", lang: grammars.TsxLanguage, source: issue728TypeScriptSource, marker: []byte("export function f"), insert: 'f', wantReuse: true},
+		{name: "toml", lang: grammars.TomlLanguage, source: issue728TOMLSource, marker: []byte("key"), insert: 'k', wantReuse: true},
+		{name: "cmake", lang: grammars.CmakeLanguage, source: issue728CMakeSource, marker: []byte("VAR"), insert: 'X', wantReuse: true},
+		{name: "sql", lang: grammars.SqlLanguage, source: issue728SQLSource, marker: []byte("AS value_"), insert: 'x', wantReuse: true},
+		{name: "ini", lang: grammars.IniLanguage, source: issue728INISource, marker: []byte("key"), insert: 'x', wantReuse: true},
+		{name: "go", lang: grammars.GoLanguage, source: issue728GoSource, marker: []byte("func f"), insert: 'f', wantReuse: true},
+	}
+	for _, tc := range cases {
+		for _, size := range []int{63 << 10, 65 << 10, 137 << 10} {
+			t.Run(fmt.Sprintf("%s/%dKiB", tc.name, size>>10), func(t *testing.T) {
+				src := tc.source(size)
+				if len(src) < size {
+					t.Fatalf("source length = %d, want at least %d bytes", len(src), size)
+				}
+				if size < 64<<10 && len(src) >= 64<<10 {
+					t.Fatalf("source length = %d, want below 64 KiB", len(src))
+				}
+				if size >= 64<<10 && len(src) < 64<<10 {
+					t.Fatalf("source length = %d, want at least 64 KiB", len(src))
+				}
+				offset := bytes.Index(src, tc.marker)
+				if offset < 0 {
+					t.Fatalf("source does not contain marker %q", tc.marker)
+				}
+				editOffset := offset + len(tc.marker)
+				edited := make([]byte, 0, len(src)+1)
+				edited = append(edited, src[:editOffset]...)
+				edited = append(edited, tc.insert)
+				edited = append(edited, src[editOffset:]...)
+				point := pointForOffset(src, editOffset)
+
+				parser := gotreesitter.NewParser(tc.lang())
+				oldTree, err := parser.Parse(src)
+				if err != nil {
+					t.Fatalf("initial parse: %v", err)
+				}
+				defer oldTree.Release()
+				oldTree.Edit(gotreesitter.InputEdit{
+					StartByte: uint32(editOffset), OldEndByte: uint32(editOffset), NewEndByte: uint32(editOffset + 1),
+					StartPoint: point, OldEndPoint: point, NewEndPoint: pointForOffset(edited, editOffset+1),
+				})
+				newTree, profile, err := parser.ParseIncrementalProfiled(edited, oldTree)
+				if err != nil {
+					t.Fatalf("incremental parse: %v", err)
+				}
+				defer newTree.Release()
+				if tc.wantReuse {
+					if profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "" {
+						t.Fatalf("incremental reuse remained unsupported: %+v", profile)
+					}
+					if profile.ReusedBytes == 0 || profile.ReusedSubtrees == 0 {
+						t.Fatalf("incremental reuse counters are empty: %+v", profile)
+					}
+				}
+				if !profile.OldTreeReuseRoute || !newTree.ParseRuntime().IncrementalOldTreeReuseRoute {
+					t.Fatalf("incremental route tag is missing: profile=%+v runtime=%s", profile, newTree.ParseRuntime().Summary())
+				}
+
+				freshParser := gotreesitter.NewParser(tc.lang())
+				freshTree, err := freshParser.Parse(edited)
+				if err != nil {
+					t.Fatalf("fresh parse: %v", err)
+				}
+				defer freshTree.Release()
+				freshDigest := issue728TreeDigest(freshTree, tc.lang())
+				requireIncrementalDeepTreeMatchesFresh(t, newTree, freshTree, tc.lang())
+				if newTree.RootNode().HasError() != freshTree.RootNode().HasError() ||
+					newTree.RootNode().Type(tc.lang()) != freshTree.RootNode().Type(tc.lang()) ||
+					issue728TreeDigest(newTree, tc.lang()) != freshDigest {
+					t.Fatalf("incremental tree differs from fresh tree: incremental=%s fresh=%s", issue728TreeDigest(newTree, tc.lang()), freshDigest)
+				}
+				t.Logf("source=%d profile={reusedBytes=%d reusedSubtrees=%d newNodes=%d unsupported=%v reason=%q oldTreeReuse=%v reparseNanos=%d} incrementalReuse=%v freshDigest=%s",
+					len(src),
+					profile.ReusedBytes, profile.ReusedSubtrees, profile.NewNodesAllocated, profile.ReuseUnsupported, profile.ReuseUnsupportedReason, profile.OldTreeReuseRoute, profile.ReparseNanos,
+					newTree.ParseRuntime().IncrementalOldTreeReuseRoute,
+					freshDigest,
+				)
+			})
+		}
+	}
+}
+
+func issue728TreeDigest(tree *gotreesitter.Tree, lang *gotreesitter.Language) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(tree.RootNode().SExpr(lang))))
+}
+
+func issue728FillSource(target int, line func(int) string) []byte {
+	var builder strings.Builder
+	for i := 0; builder.Len() < target; i++ {
+		builder.WriteString(line(i))
+	}
+	return []byte(builder.String())
+}
+
+func issue728CSSSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf(".c%d { color: #012345; margin: 0px; padding: 1px; }\n", i)
+	})
+}
+
+func issue728SCSSSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("$color%d: #012345;\n.c%d { color: $color%d; margin: 0px; padding: 1px; }\n", i, i, i)
+	})
+}
+
+func issue728TypeScriptSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("export function f%d(): number { const v = %d; return v }\n", i, i)
+	})
+}
+
+func issue728TOMLSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("key%d = \"value-%d\"\n", i, i)
+	})
+}
+
+func issue728CMakeSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("set(VAR%d value-%d)\n", i, i)
+	})
+}
+
+func issue728SQLSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("SELECT $q$payload_%06d$q$ AS value_%06d;\n", i, i)
+	})
+}
+
+func issue728INISource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("[section%d]\nkey%d = \"value-%d\"\n", i, i, i)
+	})
+}
+
+func issue728PythonSource(target int) []byte {
+	return issue728FillSource(target, func(i int) string {
+		return fmt.Sprintf("def f%d():\n    value = %d\n    return value\n\n", i, i)
+	})
+}
+
+func issue728GoSource(target int) []byte {
+	var builder strings.Builder
+	builder.WriteString("package main\n\n")
+	for i := 0; builder.Len() < target; i++ {
+		fmt.Fprintf(&builder, "func f%d() int { v := %d; return v }\n", i, i)
+	}
+	return []byte(builder.String())
+}
