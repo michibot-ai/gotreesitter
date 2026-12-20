@@ -179,6 +179,15 @@ func sbWriteFile(t *testing.T, path, data string) {
 	}
 }
 
+func sbWriteProvenance(t *testing.T) {
+	fork := os.Getenv("SB_FORK_SHA")
+	if fork == "" {
+		fork = "unknown"
+	}
+	fx := sha256.Sum256(sbFixture(t))
+	ccore.SBSetProvenance(fork, hex.EncodeToString(fx[:]), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
 func TestSBDiagnostic(t *testing.T) {
 	mode := os.Getenv("SB_MODE")
 	if mode == "" {
@@ -189,6 +198,7 @@ func TestSBDiagnostic(t *testing.T) {
 		t.Fatal("SB_OUT not set")
 	}
 	src := sbFixture(t)
+	sbWriteProvenance(t)
 	scanner.ReadProbeEnabled = true
 	sum := sha256.Sum256(src)
 	header := fmt.Sprintf("MODE %s\nFIXTURE /usr/lib/python3.13/typing.py\nFIXTURE_SHA256 %s\nFIXTURE_LEN %d\nGO %s\nGOMAXPROCS %d\n",

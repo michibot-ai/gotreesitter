@@ -204,6 +204,11 @@ type sbState struct {
 	reuseObs         []sbReuseObs
 	storedBytes      int
 	debugCfg         string
+	forkSHA          string
+	fixtureSHA       string
+	goVersion        string
+	goos             string
+	goarch           string
 	handledAdopted   map[int]map[Handle]bool
 }
 
@@ -240,8 +245,24 @@ func SBReset() {
 
 func SBEnable(on bool)           { sb.on = on; sbOn = on }
 func SBSetRunLabel(label string) { sb.runLabel = label }
-func sbSetKind(k string)         { sb.kind = k }
-func SBMemoryEstimate() int      { return sb.storedBytes }
+func SBSetProvenance(fork, fixture, goVersion, goos, goarch string) {
+	sb.forkSHA, sb.fixtureSHA, sb.goVersion, sb.goos, sb.goarch = fork, fixture, goVersion, goos, goarch
+}
+func sbSiteOf(run string) string {
+	if i := strings.Index(run, "site"); i >= 0 {
+		j := strings.IndexByte(run[i:], '-')
+		if j < 0 {
+			return run[i:]
+		}
+		return run[i : i+j]
+	}
+	if strings.Contains(run, "initial") {
+		return "initial"
+	}
+	return run
+}
+func sbSetKind(k string)    { sb.kind = k }
+func SBMemoryEstimate() int { return sb.storedBytes }
 
 func sbNow() int64 { return time.Now().UnixNano() }
 
@@ -1349,15 +1370,23 @@ func sbGzipLen(s string) int {
 	return b.Len()
 }
 
+func sbProvPrefix(run string) []string {
+	return []string{sb.forkSHA, sb.fixtureSHA, sb.goVersion, sb.goos, sb.goarch, sbSiteOf(run)}
+}
+func sbProvHeader() []string {
+	return []string{"fork_sha", "fixture_sha", "go_version", "goos", "goarch", "site"}
+}
+
 func SBDumpOrigins(w io.Writer) {
-	fmt.Fprintln(w, strings.Join([]string{
+	cols := append(sbProvHeader(), []string{
 		"origin_id", "parse_id", "run", "capture_point", "version", "lr_state", "pos_bytes", "pos_row", "pos_col", "last_position",
 		"heads", "links", "unique_paths", "summary_count", "stack_hash", "ext_active", "ext_len", "ext_hash",
 		"lex_state", "ext_lex_state", "lookahead_present", "has_error", "finished", "src_rev", "cp_incomplete",
 		"gss_bytes", "lex_bytes", "cfg_bytes", "glob_bytes", "cache_bytes", "stored_bytes", "capture_ns",
-	}, "\t"))
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "	"))
 	for _, o := range sb.origins {
-		fmt.Fprintln(w, strings.Join([]string{
+		row := append(sbProvPrefix(o.run), []string{
 			fmt.Sprint(o.id), fmt.Sprint(o.parseID), o.run, o.capturePoint, fmt.Sprint(o.version), fmt.Sprint(o.state),
 			fmt.Sprint(o.position.bytes), fmt.Sprint(o.position.row), fmt.Sprint(o.position.col), fmt.Sprint(o.lastPosition),
 			fmt.Sprint(o.heads), fmt.Sprint(o.links), fmt.Sprint(o.uniquePaths), fmt.Sprint(o.summaryCount), o.stackHashHex,
@@ -1365,12 +1394,13 @@ func SBDumpOrigins(w io.Writer) {
 			fmt.Sprint(o.lookaheadPres), fmt.Sprint(o.hasError), fmt.Sprint(o.finished), o.srcRev, fmt.Sprint(o.cpIncomplete),
 			fmt.Sprint(len(o.snap.gss)), fmt.Sprint(len(o.snap.lex)), fmt.Sprint(len(o.snap.cfg)), fmt.Sprint(len(o.snap.glob)), fmt.Sprint(len(o.snap.cache)),
 			fmt.Sprint(o.storedBytes), fmt.Sprint(o.captureNs),
-		}, "\t"))
+		}...)
+		fmt.Fprintln(w, strings.Join(row, "	"))
 	}
 }
 
 func SBDumpCandidates(w io.Writer) {
-	cols := []string{
+	cols := append(sbProvHeader(), []string{
 		"candidate_id", "parse_id", "run", "handle", "symbol", "symbol_id", "start", "end", "total_bytes", "padding_bytes", "size_bytes",
 		"lookahead_bytes", "read_dependency_extra", "protected_end", "flags", "child_count", "parse_state", "error_cost", "has_error", "classes",
 		"origin_id", "origin_valid", "origin_reason", "origin_pos", "origin_state", "origin_parse_id", "origin_capture_point",
@@ -1380,8 +1410,8 @@ func SBDumpCandidates(w io.Writer) {
 		"origin_gss_bytes", "origin_lex_bytes", "origin_cfg_bytes", "origin_glob_bytes", "origin_cache_bytes", "origin_bytes_total", "origin_gzip_bytes",
 		"origin_stack_hash", "origin_heads", "origin_links", "origin_unique_paths", "origin_summary_count", "origin_ext_len", "origin_ext_hash",
 		"origin_lex_state", "origin_ext_lex_state", "origin_lookahead_present", "origin_cp_incomplete", "origin_capture_ns",
-	}
-	fmt.Fprintln(w, strings.Join(cols, "\t"))
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "	"))
 	gzipCache := map[int]int{}
 	for _, c := range sb.cands {
 		o := sb.originByID[c.originID]
@@ -1422,35 +1452,40 @@ func SBDumpCandidates(w io.Writer) {
 			fmt.Sprint(oLexState), fmt.Sprint(oExtLexState), fmt.Sprint(oLook), fmt.Sprint(oCP), fmt.Sprint(oCapNs),
 		}
 		if o != nil {
-			row[26] = o.capturePoint
+			row[27] = o.capturePoint
 		}
-		fmt.Fprintln(w, strings.Join(row, "\t"))
+		row = append(sbProvPrefix(c.run), row...)
+		fmt.Fprintln(w, strings.Join(row, "	"))
 	}
 }
 
 func SBDumpRelations(w io.Writer) {
-	fmt.Fprintln(w, strings.Join([]string{
+	cols := append(sbProvHeader(), []string{
 		"relation_id", "parse_id", "run", "origin_id", "handle", "kind", "symbol", "symbol_id", "start", "padding_bytes", "size_bytes",
 		"lookahead_bytes", "state", "flags", "child_count", "adopted",
-	}, "\t"))
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "	"))
 	for _, r := range sb.relations {
-		fmt.Fprintln(w, strings.Join([]string{
+		row := append(sbProvPrefix(r.run), []string{
 			fmt.Sprint(r.id), fmt.Sprint(r.parseID), r.run, fmt.Sprint(r.originID), fmt.Sprintf("%x", uint64(r.handle)), r.kind,
 			r.symName, fmt.Sprint(r.symbol), fmt.Sprint(r.start), fmt.Sprint(r.paddingBytes), fmt.Sprint(r.sizeBytes),
 			fmt.Sprint(r.lookahead), fmt.Sprint(r.state), fmt.Sprint(r.flags), fmt.Sprint(r.childCount), fmt.Sprint(r.adopted),
-		}, "\t"))
+		}...)
+		fmt.Fprintln(w, strings.Join(row, "	"))
 	}
 }
 
 func SBDumpReuseAttempts(w io.Writer) {
-	fmt.Fprintln(w, strings.Join([]string{
+	cols := append(sbProvHeader(), []string{
 		"parse_id", "run", "handle", "position", "symbol", "symbol_id", "total_bytes", "reason",
-	}, "\t"))
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "	"))
 	for _, o := range sb.reuseObs {
-		fmt.Fprintln(w, strings.Join([]string{
+		row := append(sbProvPrefix(o.run), []string{
 			fmt.Sprint(o.parseID), o.run, fmt.Sprintf("%x", uint64(o.handle)), fmt.Sprint(o.byteOffset), o.symName, fmt.Sprint(o.symbol),
 			fmt.Sprint(o.totalBytes), o.reason,
-		}, "\t"))
+		}...)
+		fmt.Fprintln(w, strings.Join(row, "	"))
 	}
 }
 

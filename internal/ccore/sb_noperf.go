@@ -13,17 +13,18 @@ const sbOn = false
 
 type sbSnap struct{}
 
-func sbSetKind(string)              {}
-func SBReset()                      {}
-func SBEnable(bool)                 {}
-func SBSetRunLabel(string)          {}
-func SBDumpCandidates(io.Writer)    {}
-func SBDumpOrigins(io.Writer)       {}
-func SBDumpRelations(io.Writer)     {}
-func SBDumpReuseAttempts(io.Writer) {}
-func SBDumpSummary(io.Writer)       {}
-func SBDumpDebug(io.Writer)         {}
-func SBMemoryEstimate() int         { return 0 }
+func sbSetKind(string)                                       {}
+func SBReset()                                               {}
+func SBEnable(bool)                                          {}
+func SBSetRunLabel(string)                                   {}
+func SBSetProvenance(string, string, string, string, string) {}
+func SBDumpCandidates(io.Writer)                             {}
+func SBDumpOrigins(io.Writer)                                {}
+func SBDumpRelations(io.Writer)                              {}
+func SBDumpReuseAttempts(io.Writer)                          {}
+func SBDumpSummary(io.Writer)                                {}
+func SBDumpDebug(io.Writer)                                  {}
+func SBMemoryEstimate() int                                  { return 0 }
 
 func (p *Parser) sbParseBegin(old Handle, src []byte) {}
 func (p *Parser) sbParseEnd()                         {}
