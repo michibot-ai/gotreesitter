@@ -152,6 +152,7 @@ type sbParse struct {
 	nodesVisited  int
 	candsSelected int
 	candsSkipped  int
+	inlineSkipped int
 	origins       int
 	relations     int
 	captureCount  int
@@ -861,6 +862,7 @@ func (p *Parser) sbEnumerateOldTree(root Handle) {
 			// at many offsets, so an inline node cannot carry a unique origin.
 			// They are not reuse candidates here; internal/ERROR subtrees are heap.
 			ps.candsSkipped++
+			ps.inlineSkipped++
 			continue
 		}
 		m := sbNodeMetaOf(p, it.h)
@@ -1582,8 +1584,8 @@ func SBDumpSummary(w io.Writer) {
 			_ = sentinel
 		}
 		exactUnion, exactRanges := sbUnionBytes(parseCands, true)
-		fmt.Fprintf(w, "SBPARSE parse_id=%d run=%s old=%t src_len=%d src_rev=%s nodes_visited=%d candidates_selected=%d candidates_skipped=%d origins=%d relations=%d capture_count=%d capture_ns=%d compare_count=%d compare_ns=%d lookup_count=%d source_check_ns=%d cp_incomplete=%d scan_stops=%d shifts=%d reductions=%d lex_calls=%d reused_nodes=%d reused_bytes=%d finished=%t has_error=%t\n",
-			ps.id, ps.run, ps.old, ps.srcLen, ps.srcRev, ps.nodesVisited, ps.candsSelected, ps.candsSkipped, ps.origins, ps.relations,
+		fmt.Fprintf(w, "SBPARSE parse_id=%d run=%s old=%t src_len=%d src_rev=%s nodes_visited=%d candidates_selected=%d candidates_skipped=%d inline_skipped=%d origins=%d relations=%d capture_count=%d capture_ns=%d compare_count=%d compare_ns=%d lookup_count=%d source_check_ns=%d cp_incomplete=%d scan_stops=%d shifts=%d reductions=%d lex_calls=%d reused_nodes=%d reused_bytes=%d finished=%t has_error=%t\n",
+			ps.id, ps.run, ps.old, ps.srcLen, ps.srcRev, ps.nodesVisited, ps.candsSelected, ps.candsSkipped, ps.inlineSkipped, ps.origins, ps.relations,
 			ps.captureCount, ps.captureNs, ps.compareCount, ps.compareNs, ps.lookups, ps.sourceCheckNs, ps.cpIncomplete, ps.scanStops,
 			ps.shifts, ps.reductions, ps.lexCalls, ps.reusedNodes, ps.reusedBytes, ps.finished, ps.hasError)
 		fmt.Fprintf(w, "SBCAND_SUMMARY parse_id=%d run=%s candidates=%d candidate_bytes=%d origin_valid=%d protected_equal=%d gss_match=%d lexer_scanner_match=%d config_match=%d global_match=%d exact_match=%d exact_sum_bytes=%d exact_union_bytes=%d exact_distinct_ranges=%d exact_distinct_origins=%d eligible=%d eligible_sum_bytes=%d\n",
