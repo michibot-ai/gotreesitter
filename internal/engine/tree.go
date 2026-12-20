@@ -50,6 +50,226 @@ type nodeOccKey struct {
 	ordinal uint32
 }
 
+type nodePathKey struct {
+	hash  uint64
+	depth uint32
+}
+
+type nodePathEntry struct {
+	hash uint64
+	off  uint32
+	n    uint32
+	node *Node
+}
+
+func hashNodePath(path []uint32) uint64 {
+	h := uint64(1469598103934665603)
+	for _, ord := range path {
+		h ^= uint64(ord)
+		h *= 1099511628211
+	}
+	return h
+}
+
+// pathToRoot appends the visible-child ordinal path from o.root to n. It
+// returns ok=false when n's parent chain does not reach o.root (for example a
+// synthetic node or a node from a different owner).
+func (o *treeOwner) pathToRoot(n *Node, dst []uint32) ([]uint32, bool) {
+	if o == nil || o.root == nil || n == nil {
+		return dst, false
+	}
+	if n == o.root {
+		return dst, true
+	}
+	var buf [64]uint32
+	tmp := buf[:0]
+	cur := n
+	for cur != nil && cur != o.root {
+		if cur.parent == nil || cur.parent == lazyNodeParent {
+			return dst, false
+		}
+		tmp = append(tmp, cur.value.Ordinal)
+		cur = cur.parent
+	}
+	if cur != o.root {
+		return dst, false
+	}
+	for i := len(tmp) - 1; i >= 0; i-- {
+		dst = append(dst, tmp[i])
+	}
+	return dst, true
+}
+
+// lookupViewPathLocked returns the unique Node for path, requiring o.mu held.
+func (o *treeOwner) lookupViewPathLocked(path []uint32, hash uint64) *Node {
+	if o.viewCount == 0 || len(path) == 0 {
+		return nil
+	}
+	tab := o.viewTab
+	mask := o.viewMask
+	for idx := hash & mask; ; idx = (idx + 1) & mask {
+		e := &tab[idx]
+		if e.node == nil {
+			return nil
+		}
+		if e.hash != hash || int(e.n) != len(path) || int(e.off)+int(e.n) > len(o.viewOrds) {
+			continue
+		}
+		same := true
+		for j, ord := range path {
+			if o.viewOrds[int(e.off)+j] != ord {
+				same = false
+				break
+			}
+		}
+		if same {
+			return e.node
+		}
+	}
+}
+
+func (o *treeOwner) growViewTableLocked() {
+	size := 16
+	if len(o.viewTab) > 0 {
+		size = len(o.viewTab) * 2
+	}
+	old := o.viewTab
+	o.viewTab = make([]nodePathEntry, size)
+	o.viewMask = uint64(size - 1)
+	if len(old) == 0 {
+		return
+	}
+	for i := range old {
+		e := old[i]
+		if e.node == nil {
+			continue
+		}
+		for idx := e.hash & o.viewMask; ; idx = (idx + 1) & o.viewMask {
+			if o.viewTab[idx].node == nil {
+				o.viewTab[idx] = e
+				break
+			}
+		}
+	}
+}
+
+// registerViewPathLocked records node as the identity for path. Caller holds o.mu.
+func (o *treeOwner) registerViewPathLocked(path []uint32, hash uint64, node *Node) {
+	if len(path) == 0 || node == nil {
+		return
+	}
+	if len(o.viewTab) == 0 || (o.viewCount+1)*10 >= len(o.viewTab)*7 {
+		o.growViewTableLocked()
+	}
+	off := uint32(len(o.viewOrds))
+	o.viewOrds = append(o.viewOrds, path...)
+	e := nodePathEntry{hash: hash, off: off, n: uint32(len(path)), node: node}
+	for idx := hash & o.viewMask; ; idx = (idx + 1) & o.viewMask {
+		if o.viewTab[idx].node == nil {
+			o.viewTab[idx] = e
+			o.viewCount++
+			return
+		}
+	}
+}
+
+// allocLazyLocked returns a zeroed Node from the owner's lazy slab. Caller holds o.mu.
+func (o *treeOwner) allocLazyLocked(val ccore.Node) *Node {
+	if len(o.lazyChunk) == 0 {
+		o.lazyChunk = make([]Node, 64)
+	}
+	n := &o.lazyChunk[0]
+	o.lazyChunk = o.lazyChunk[1:]
+	n.owner = o
+	n.parent = lazyNodeParent
+	n.value = val
+	return n
+}
+
+// lookupOrCreateViewPathLocked returns the unique Node for a visible
+// occurrence path, creating a range-only lazy view when none exists yet.
+// Caller holds o.mu.
+func (o *treeOwner) lookupOrCreateViewPathLocked(path []uint32, hash uint64, val ccore.Node) (*Node, bool) {
+	if n := o.lookupViewPathLocked(path, hash); n != nil {
+		return n, false
+	}
+	n := o.allocLazyLocked(val)
+	o.registerViewPathLocked(path, hash, n)
+	return n, true
+}
+
+// adoptLazyLocked promotes an existing lazy view for the occurrence to the
+// canonical interned node (same *Node pointer). Caller holds o.mu.
+func (o *treeOwner) adoptLazyLocked(ex *Node, c ccore.Node, parent *Node) bool {
+	if ex.parent != lazyNodeParent {
+		return false
+	}
+	ex.parent = parent
+	ex.value = c
+	return true
+}
+
+// canonicalLocked returns the canonical Node for (parent, c), creating it if
+// absent. Canonical nodes are not entered in the lazy path index; lazy
+// lookups consult occ along the ordinal path instead. Caller holds o.mu.
+func (o *treeOwner) canonicalLocked(c ccore.Node, parent *Node) *Node {
+	key := nodeOccKey{parent: parent, ordinal: c.Ordinal}
+	if n := o.occ[key]; n != nil {
+		return n
+	}
+	if o.occ == nil {
+		o.occ = make(map[nodeOccKey]*Node, 8)
+		o.kids = make(map[*Node][]*Node, 4)
+	}
+	n := &Node{owner: o, parent: parent, value: c}
+	o.occ[key] = n
+	o.kids[parent] = append(o.kids[parent], n)
+	o.made.Add(1)
+	ccoreViewsMade.Add(1)
+	return n
+}
+
+// adoptLazyByPathLocked adopts a pre-existing lazy view at path as the
+// canonical node for (parent, c), preserving its *Node pointer. Caller holds o.mu.
+func (o *treeOwner) adoptLazyByPathLocked(path []uint32, c ccore.Node, parent *Node) *Node {
+	if len(path) > 0 {
+		hash := hashNodePath(path)
+		if ex := o.lookupViewPathLocked(path, hash); ex != nil {
+			key := nodeOccKey{parent: parent, ordinal: c.Ordinal}
+			if n := o.occ[key]; n != nil {
+				return n
+			}
+			created := o.adoptLazyLocked(ex, c, parent)
+			if o.occ == nil {
+				o.occ = make(map[nodeOccKey]*Node, 8)
+				o.kids = make(map[*Node][]*Node, 4)
+			}
+			o.occ[key] = ex
+			if created {
+				o.kids[parent] = append(o.kids[parent], ex)
+			}
+			return ex
+		}
+	}
+	return o.canonicalLocked(c, parent)
+}
+
+// canonicalAtPathLocked walks ords below start and returns the canonical node
+// only when every step is already interned. Caller holds o.mu.
+func (o *treeOwner) canonicalAtPathLocked(ords []uint32, start *Node) *Node {
+	if len(o.occ) == 0 || start == nil || len(ords) == 0 {
+		return nil
+	}
+	parent := start
+	for _, ord := range ords {
+		parent = o.occ[nodeOccKey{parent: parent, ordinal: ord}]
+		if parent == nil {
+			return nil
+		}
+	}
+	return parent
+}
+
 // treeOffset stores a chained RootNodeWithOffset coordinate transform using
 // C's wrapping uint32 point_add arithmetic.
 type treeOffset struct {
@@ -219,6 +439,15 @@ type treeOwner struct {
 	mu   sync.RWMutex
 	occ  map[nodeOccKey]*Node
 	kids map[*Node][]*Node
+	// Identity index for visible occurrences keyed by the visible-child ordinal
+	// path from the tree root (part2-10 S-E). It gives range-only lazy query
+	// captures and canonical Node traversal a single *Node per occurrence, even
+	// when one path creates a node first and the other reaches it later.
+	viewTab   []nodePathEntry
+	viewMask  uint64
+	viewCount int
+	viewOrds  []uint32
+	lazyChunk []Node
 
 	made              atomic.Int64
 	released          atomic.Bool
@@ -269,75 +498,57 @@ func (o *treeOwner) intern(c ccore.Node, parent *Node) *Node {
 		return n
 	}
 	o.mu.Lock()
-	key := nodeOccKey{parent: parent, ordinal: c.Ordinal}
-	if n := o.occ[key]; n != nil {
+	if n := o.occ[nodeOccKey{parent: parent, ordinal: c.Ordinal}]; n != nil {
 		o.mu.Unlock()
 		return n
 	}
-	if o.occ == nil {
-		o.occ = make(map[nodeOccKey]*Node, 8)
-		o.kids = make(map[*Node][]*Node, 4)
+	var pathBuf [64]uint32
+	var path []uint32
+	if o.viewCount > 0 && parent != nil {
+		if parent == o.root {
+			path = append(pathBuf[:0], c.Ordinal)
+		} else if p, ok := o.pathToRoot(parent, pathBuf[:0]); ok {
+			path = append(p, c.Ordinal)
+		}
 	}
-	n := &Node{
-		owner:  o,
-		parent: parent,
-		value:  c,
-	}
-	o.occ[key] = n
-	o.kids[parent] = append(o.kids[parent], n)
-	o.made.Add(1)
+	n := o.adoptLazyByPathLocked(path, c, parent)
 	o.mu.Unlock()
-	ccoreViewsMade.Add(1)
 	return n
 }
 
 func (o *treeOwner) internChildren(kids []ccore.Node, parent *Node) []*Node {
 	out := make([]*Node, len(kids))
-	o.mu.RLock()
-	missing := 0
-	for i := range kids {
-		if n := o.occ[nodeOccKey{parent: parent, ordinal: kids[i].Ordinal}]; n != nil {
-			out[i] = n
-		} else {
-			missing++
-		}
-	}
-	o.mu.RUnlock()
-	if missing == 0 {
-		return out
-	}
-	var created int64
 	o.mu.Lock()
 	if o.occ == nil {
 		o.occ = make(map[nodeOccKey]*Node, max(8, len(kids)))
 		o.kids = make(map[*Node][]*Node, 4)
 	}
-	for i := range kids {
-		if out[i] != nil {
-			continue
+	var parentPath []uint32
+	var pbuf [64]uint32
+	hasLazy := o.viewCount > 0
+	if hasLazy && parent != nil && len(kids) > 0 {
+		if parent == o.root {
+			parentPath = pbuf[:0]
+		} else if p, ok := o.pathToRoot(parent, pbuf[:0]); ok {
+			parentPath = p
+		} else {
+			hasLazy = false
 		}
-		key := nodeOccKey{parent: parent, ordinal: kids[i].Ordinal}
-		if n := o.occ[key]; n != nil {
+	}
+	var pathBuf [128]uint32
+	for i := range kids {
+		if n := o.occ[nodeOccKey{parent: parent, ordinal: kids[i].Ordinal}]; n != nil {
 			out[i] = n
 			continue
 		}
-		n := &Node{
-			owner:  o,
-			parent: parent,
-			value:  kids[i],
+		var path []uint32
+		if hasLazy && parent != nil {
+			path = append(pathBuf[:0], parentPath...)
+			path = append(path, kids[i].Ordinal)
 		}
-		o.occ[key] = n
-		o.kids[parent] = append(o.kids[parent], n)
-		out[i] = n
-		created++
-	}
-	if created != 0 {
-		o.made.Add(created)
+		out[i] = o.adoptLazyByPathLocked(path, kids[i], parent)
 	}
 	o.mu.Unlock()
-	if created != 0 {
-		ccoreViewsMade.Add(created)
-	}
 	return out
 }
 
@@ -352,6 +563,10 @@ func (o *treeOwner) release() {
 	o.mu.Lock()
 	o.occ = nil
 	o.kids = nil
+	o.viewTab = nil
+	o.viewMask = 0
+	o.viewCount = 0
+	o.viewOrds = nil
 	o.overlay = nil
 	o.root = nil
 	o.mu.Unlock()
@@ -931,8 +1146,6 @@ func (n *Node) canon() *Node {
 			n.value = path[i]
 			o.occ[key] = n
 			o.kids[parent] = append(o.kids[parent], n)
-			o.made.Add(1)
-			ccoreViewsMade.Add(1)
 			o.mu.Unlock()
 			return n
 		}
@@ -1068,7 +1281,7 @@ func stackEntryNodeStartPoint(entry stackEntry) Point { return entry.node.StartP
 func stackEntryNodeEndPoint(entry stackEntry) Point   { return entry.node.EndPoint() }
 func stackEntryNodeChildCount(entry stackEntry) int   { return entry.node.ChildCount() }
 
-func nodeChildCount(n *Node) int            { return n.ChildCount() }
+func nodeChildCount(n *Node) int              { return n.ChildCount() }
 func nodeChildCountNoMaterialize(n *Node) int { return n.ChildCount() }
 
 func nodeChildAtForReason(n *Node, i int, _ materializeReason) *Node {

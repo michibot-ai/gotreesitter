@@ -4936,50 +4936,59 @@ func (o *treeOwner) materializeCaptures(
 	for _, c := range srcCaps {
 		dst = append(dst, QueryCapture{
 			CaptureName: cq.CaptureNameForID(uint32(c.Index)),
-			Node: o.resolveNode(cur, startNode, startVal, c.Node, cache),
+			Node:        o.resolveNode(cur, startNode, startVal, c.Node, cache),
 		})
 	}
 	return dst
 }
 
-// lazyNodeKey identifies a core occurrence for the range-only capture path.
-type lazyNodeKey struct {
-	H       ccore.Handle
-	Ordinal uint32
-	Start   uint32
-}
-
 // materializeRangeCaptures builds query captures as range-only Node views
 // (part2-10 S-E). It reads StartByte/EndByte from the core node without
-// resolving a path or interning headers; any method other than StartByte /
-// EndByte materializes the canonical node on demand through Node.canon().
+// resolving a path or interning headers. Every visible occurrence has one
+// unique *Node in the owner's path index, shared with canonical traversal, so
+// pointer identity is preserved across cursors and cold->warm interleavings;
+// any method other than StartByte/EndByte materializes through Node.canon().
 // Only used for patterns with no node predicates and no directives.
 func (o *treeOwner) materializeRangeCaptures(
+	cur *query.Cursor,
 	cq *query.Query,
 	startNode *Node,
 	startVal ccore.Node,
 	srcCaps []query.NodeCapture,
-	cache *map[lazyNodeKey]*Node,
+	cache *ccoreNodeResolveCache,
 	dst []QueryCapture,
 ) []QueryCapture {
+	var prefixBuf [64]uint32
+	prefix, prefixOK := o.pathToRoot(startNode, prefixBuf[:0])
+	var pathBuf [128]uint32
+	o.mu.Lock()
+	var created int64
 	for _, c := range srcCaps {
 		var n *Node
 		if ccoreSameNode(c.Node, startVal) {
 			n = startNode
 		} else {
-			if *cache == nil {
-				*cache = make(map[lazyNodeKey]*Node, 16)
-			}
-			key := lazyNodeKey{H: c.Node.H, Ordinal: c.Node.Ordinal, Start: c.Node.Start.Bytes()}
-			if ln := (*cache)[key]; ln != nil {
-				n = ln
-			} else {
-				n = &Node{
-					owner:  o,
-					parent: lazyNodeParent,
-					value:  c.Node,
+			if prefixOK && cur != nil && c.Node.Ordinal != 0 {
+				var ordBuf [64]uint32
+				if ords, ok := cur.OccurrencePath(c.Node, ordBuf[:0]); ok && len(ords) > 0 {
+					n = o.canonicalAtPathLocked(ords, startNode)
+					if n == nil {
+						path := ords
+						if len(prefix) > 0 {
+							path = append(append(pathBuf[:0], prefix...), ords...)
+						}
+						var made bool
+						n, made = o.lookupOrCreateViewPathLocked(path, hashNodePath(path), c.Node)
+						if made {
+							created++
+						}
+					}
 				}
-				(*cache)[key] = n
+			}
+			if n == nil {
+				o.mu.Unlock()
+				n = o.resolveNode(cur, startNode, startVal, c.Node, cache)
+				o.mu.Lock()
 			}
 		}
 		dst = append(dst, QueryCapture{
@@ -4987,6 +4996,11 @@ func (o *treeOwner) materializeRangeCaptures(
 			Node:        n,
 		})
 	}
+	if created != 0 {
+		o.made.Add(created)
+		ccoreViewsMade.Add(created)
+	}
+	o.mu.Unlock()
 	return dst
 }
 
@@ -5021,7 +5035,7 @@ func installOwnerArmPredFilter(
 			for _, capItem := range caps {
 				armCaps = append(armCaps, QueryCapture{
 					CaptureName: cq.CaptureNameForID(uint32(capItem.Index)),
-					Node: o.resolveNode(cur, startNode, startVal, capItem.Node, &armCache),
+					Node:        o.resolveNode(cur, startNode, startVal, capItem.Node, &armCache),
 				})
 			}
 			return q.matchesPredicates(grp.preds, armCaps, lang, source)
@@ -5052,7 +5066,7 @@ func installNodeArmPredFilter(
 		for _, capItem := range caps {
 			armCaps = append(armCaps, QueryCapture{
 				CaptureName: cq.CaptureNameForID(uint32(capItem.Index)),
-				Node: capItem.Node,
+				Node:        capItem.Node,
 			})
 		}
 		return q.matchesPredicates(grp.preds, armCaps, lang, source)
@@ -5548,7 +5562,7 @@ func (q *Query) executeNodesWithCursor(
 			for _, c := range nm.Captures {
 				capSlab = append(capSlab, QueryCapture{
 					CaptureName: cq.CaptureNameForID(uint32(c.Index)),
-					Node: c.Node,
+					Node:        c.Node,
 				})
 			}
 			caps = capSlab[start:len(capSlab):len(capSlab)]
@@ -5594,6 +5608,11 @@ func (c *QueryCursor) initCore() bool {
 	}
 
 	if o := c.coreOwner; o != nil && o.canUseDirectCore() && o.lang == c.lang && c.coreStartNode.value.H != 0 {
+		if c.coreStartNode.isLazy() {
+			if canonStart := c.coreStartNode.canon(); canonStart != nil {
+				c.coreStartNode = canonStart
+			}
+		}
 		startVal := c.coreStartNode.value
 		cur := query.NewCursor()
 		if c.hasByteRange {
@@ -5711,7 +5730,7 @@ func (c *QueryCursor) nextMatchCore() (QueryMatch, bool) {
 			if meta.hasNodePredicates || meta.hasDirectives || c.coreWarm {
 				c.coreCapSlab = o.materializeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
 			} else {
-				c.coreCapSlab = o.materializeRangeCaptures(cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreLazyNodes, c.coreCapSlab)
+				c.coreCapSlab = o.materializeRangeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
 			}
 			caps = c.coreCapSlab[start:len(c.coreCapSlab):len(c.coreCapSlab)]
 		}
@@ -5764,7 +5783,7 @@ func (c *QueryCursor) nextMatchCoreNode() (QueryMatch, bool) {
 			for _, capItem := range nm.Captures {
 				c.coreCapSlab = append(c.coreCapSlab, QueryCapture{
 					CaptureName: cq.CaptureNameForID(uint32(capItem.Index)),
-					Node: capItem.Node,
+					Node:        capItem.Node,
 				})
 			}
 			caps = c.coreCapSlab[start:len(c.coreCapSlab):len(c.coreCapSlab)]
