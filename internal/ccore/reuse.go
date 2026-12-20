@@ -199,6 +199,9 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			// lastExternal in place (extShift does not run for a subtree with
 			// no external tokens), and the parse state at the candidate's start
 			// is still checked by canReuseFirstLeafFields below.
+			if f0On {
+				p.f0Mismatch(version, sym, byteOffset, position, totalBytes, endByteOffset, r, result, *state, lastExternal)
+			}
 			if p.hasExternalTokens(result) {
 				if p.logf != nil {
 					p.log("reusable_node_has_different_external_scanner_state symbol:%s", p.symName(sym))
@@ -311,6 +314,9 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			p.largestReuse = totalBytes
 		}
 		*outLeafSym = leafSym
+		if f0On {
+			p.f0ReuseSuccess(version, sym, byteOffset, totalBytes)
+		}
 		return result
 	}
 	return 0

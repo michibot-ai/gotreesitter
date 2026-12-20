@@ -505,6 +505,9 @@ func (p *Parser) advance(version int, allowReuse bool, lastPosition uint32) bool
 	position := p.nodes[p.heads[version].node].position.bytes
 	var entry *ActionEntry
 	lastExternal := p.heads[version].lastExternal
+	if f0On {
+		p.f0Advance(version, allowReuse, state, position, lastExternal)
+	}
 	var lookahead Handle
 	var laSym Symbol
 	didReuse := false
@@ -1004,6 +1007,10 @@ func (p *Parser) parseWith(src []byte, old Handle) (stop string) {
 		}
 	}
 	p.src = src
+	if f0On {
+		p.f0ParseBegin(old)
+		defer p.f0ParseEnd()
+	}
 	attemptTokens, attemptCalls := 0, 0
 	if old != 0 && (p.shortcutOn || p.lengthShortcutOn) && p.includedRanges == nil {
 		p.stop = ""

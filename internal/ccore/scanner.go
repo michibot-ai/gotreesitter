@@ -43,6 +43,9 @@ type ExtScan struct {
 	LookaheadEnd         uint32 // C ts_lexer_finish lookahead end, set even when no token was found
 	DidGetColumn         bool   // the scanner read the column (C Lexer.did_get_column)
 	CheckpointIncomplete bool   // the port's encoding omitted data needed to resume scanning
+	ReadMin              int    // perf F0 probe: lowest byte actually read by the scanner
+	ReadMax              int    // perf F0 probe: one past the highest byte actually read
+	ReadValid            bool   // perf F0 probe: ReadMin/ReadMax were recorded
 }
 
 // StopScannerCheckpoint is returned before the core can retain or compare an
@@ -325,6 +328,10 @@ func (p *Parser) lexExternal(version int, parseState uint16, mode LexMode, cur L
 	scanStart := cur
 	valid := rows[mode.ExternalLexState]
 	var found bool
+	var f0t0 int64
+	if f0On {
+		f0t0 = f0Now()
+	}
 	if p.includedRanges == nil {
 		scanPos, scanRow, scanCol := int(cur.bytes), cur.row, cur.col
 		if scanPos == 0 && len(p.src) >= 3 && p.src[0] == 0xEF && p.src[1] == 0xBB && p.src[2] == 0xBF {
@@ -341,6 +348,9 @@ func (p *Parser) lexExternal(version int, parseState uint16, mode LexMode, cur L
 		cursor := p.resetIncludedCursor(cur)
 		scanStart = cursor.pos
 		found = p.scanner.(RangedExtScanner).ScanIncluded(p.src, ScannerCursor{cursor}, prev, valid, e.buf, res)
+	}
+	if f0On {
+		p.f0ScanCall(version, parseState, mode, cur, scanStart, prev, found, res, e.buf, errorMode, f0Now()-f0t0)
 	}
 	*calledGetColumn = *calledGetColumn || res.DidGetColumn
 	if res.LookaheadEnd > *lookaheadEnd { // ts_lexer_finish

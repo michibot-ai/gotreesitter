@@ -396,6 +396,7 @@ func (a *ccoreExtScanner) scanWithCursor(src []byte, pos int, row, col uint32, c
 	found := a.sc.Scan(a.payload, el, valid)
 	out.DidGetColumn = el.DidGetColumn()
 	out.LookaheadEnd = el.LookaheadEndByte() // ts_lexer_finish
+	out.ReadMin, out.ReadMax, out.ReadValid = el.ReadProbe()
 	if !found {
 		return false
 	}

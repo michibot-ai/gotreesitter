@@ -32,6 +32,8 @@ type Lexer struct {
 	// scanner attempt ran. The token source carries it across scanner retries.
 	lookaheadEndByte uint32
 	resultSymbol     Symbol
+	probeMin         int
+	probeMax         int
 
 	endMarked       bool
 	columnDataValid bool
@@ -77,6 +79,8 @@ func (l *Lexer) Reset(source []byte, pos int, row, col uint32) {
 	l.resultSymbol = 0
 	l.hasResult = false
 	l.lookaheadEndByte = 0
+	l.probeMin = -1
+	l.probeMax = -1
 	l.columnDataValid = false
 	l.columnData = 0
 	l.didGetColumn = false
@@ -240,9 +244,15 @@ func (l *Lexer) Lookahead() rune {
 	}
 	b := l.source[l.pos]
 	if b < utf8.RuneSelf {
+		if readProbeOn {
+			probeNoteRead(l, l.pos, l.pos+1)
+		}
 		return rune(b)
 	}
-	r, _ := utf8.DecodeRune(l.source[l.pos:])
+	r, size := utf8.DecodeRune(l.source[l.pos:])
+	if readProbeOn {
+		probeNoteRead(l, l.pos, l.pos+size)
+	}
 	return r
 }
 
@@ -259,7 +269,10 @@ func (l *Lexer) Previous() rune {
 	if l == nil || l.pos <= 0 || l.pos > len(l.source) {
 		return 0
 	}
-	r, _ := utf8.DecodeLastRune(l.source[:l.pos])
+	r, size := utf8.DecodeLastRune(l.source[:l.pos])
+	if readProbeOn {
+		probeNoteRead(l, l.pos-size, l.pos)
+	}
 	return r
 }
 
@@ -279,6 +292,9 @@ func (l *Lexer) Advance(skip bool) {
 	size := 1
 	if b >= utf8.RuneSelf {
 		r, size = utf8.DecodeRune(l.source[l.pos:])
+	}
+	if readProbeOn {
+		probeNoteRead(l, l.pos, l.pos+size)
 	}
 	isBOM := l.pos == 0 && r == byteOrderMarkRune
 	l.pos += size
@@ -324,6 +340,9 @@ func (l *Lexer) AdvanceSpaces(skip bool) int {
 		return n
 	}
 	if l.pos >= len(l.source) || l.source[l.pos] != ' ' {
+		if readProbeOn && l.pos < len(l.source) {
+			probeNoteRead(l, l.pos, l.pos+1)
+		}
 		return 0
 	}
 	start := l.pos
@@ -331,6 +350,12 @@ func (l *Lexer) AdvanceSpaces(skip bool) int {
 		l.pos++
 	}
 	n := l.pos - start
+	if readProbeOn {
+		probeNoteRead(l, start, l.pos)
+		if l.pos < len(l.source) {
+			probeNoteRead(l, l.pos, l.pos+1)
+		}
+	}
 	l.point.Column += uint32(n)
 	if l.columnDataValid {
 		l.columnData += uint32(n)
@@ -360,6 +385,9 @@ func (l *Lexer) AdvanceUntilNewline(skip bool) int {
 		return n
 	}
 	if l.pos >= len(l.source) || l.source[l.pos] == '\n' {
+		if readProbeOn && l.pos < len(l.source) {
+			probeNoteRead(l, l.pos, l.pos+1)
+		}
 		return 0
 	}
 	start := l.pos
@@ -367,6 +395,12 @@ func (l *Lexer) AdvanceUntilNewline(skip bool) int {
 		l.pos++
 	}
 	n := l.pos - start
+	if readProbeOn {
+		probeNoteRead(l, start, l.pos)
+		if l.pos < len(l.source) {
+			probeNoteRead(l, l.pos, l.pos+1)
+		}
+	}
 	l.point.Column += uint32(n)
 	if l.columnDataValid {
 		segment := l.source[start:l.pos]
@@ -409,6 +443,9 @@ func (l *Lexer) AdvanceLineContent(skip bool) (int, int, rune) {
 	}
 	start := l.pos
 	n, count, last := lineContent(l.source[start:])
+	if readProbeOn {
+		probeNoteRead(l, start, start+n)
+	}
 	if n == 0 {
 		return 0, 0, 0
 	}
@@ -475,6 +512,9 @@ func (l *Lexer) HasPreviousBytes(text string) bool {
 	start := l.pos - len(text)
 	if start < 0 {
 		return false
+	}
+	if readProbeOn {
+		probeNoteRead(l, start, start+len(text))
 	}
 	for i := 0; i < len(text); i++ {
 		if l.source[start+i] != text[i] {
@@ -543,6 +583,9 @@ func (l *Lexer) computeColumnData() {
 			l.point.Column += uint32(boundary - end)
 			l.pos, end = boundary, boundary
 		}
+	}
+	if readProbeOn {
+		probeNoteRead(l, lineStart, end)
 	}
 	segment := l.source[lineStart:end]
 	if lineStart == 0 && hasBOMPrefix(segment) {

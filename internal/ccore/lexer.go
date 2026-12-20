@@ -514,6 +514,9 @@ func (p *Parser) lexErrorSkip(version int, parseState uint16, start Length, mode
 	if p.logf != nil {
 		p.log("skip_unrecognized_character")
 	}
+	if f0On {
+		p.f0SkipToken(version, parseState, mode, start)
+	}
 	errStart, cur := p.fail[0], p.fail[1]
 	errEnd := errStart
 	// The failed scans' lookahead ends are already in lookaheadEnd (C/parser.c:601).
