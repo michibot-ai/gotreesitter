@@ -32,8 +32,10 @@ var notServedFiles = map[string]string{
 	"walk.go":           "tree walks used by tests and the conversion's read-only checks",
 
 	"scandiff_cursor_probe.go": "standalone scanner comparison built only with the C parity tag",
-	"f0_noperf.go": "perf-only F0 diagnostics; const f0On=false stubs, no allocation",
-	"f0_perf.go": "perf-only F0 candidate diagnostics; compiled only with -tags perf",
+	"f0_noperf.go":             "perf-only F0 diagnostics; const f0On=false stubs, no allocation",
+	"f0_perf.go":               "perf-only F0 candidate diagnostics; compiled only with -tags perf",
+	"sb_noperf.go":             "perf-only S-B checkpoint diagnostics; const sbOn=false stubs, no allocation",
+	"sb_perf.go":               "perf-only S-B capture-only checkpoint diagnostics; compiled only with -tags perf",
 }
 
 // A non-test file in the package that is neither scanned nor listed with a reason fails.

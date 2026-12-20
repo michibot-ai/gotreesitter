@@ -352,6 +352,9 @@ func (p *Parser) lexExternal(version int, parseState uint16, mode LexMode, cur L
 	if f0On {
 		p.f0ScanCall(version, parseState, mode, cur, scanStart, prev, found, res, e.buf, errorMode, f0Now()-f0t0)
 	}
+	if sbOn {
+		p.sbScanResult(res.CheckpointIncomplete, "")
+	}
 	*calledGetColumn = *calledGetColumn || res.DidGetColumn
 	if res.LookaheadEnd > *lookaheadEnd { // ts_lexer_finish
 		*lookaheadEnd = res.LookaheadEnd
@@ -364,9 +367,21 @@ func (p *Parser) lexExternal(version int, parseState uint16, mode LexMode, cur L
 	}
 	if res.CheckpointIncomplete {
 		p.stop = StopScannerCheckpoint
+		if sbOn {
+			p.sbScanResult(true, p.stop)
+		}
 		return false
 	}
 	tok := res.Token
+	if sbOn {
+		extra := 0
+		if res.ReadValid {
+			if over := res.ReadMax - int(res.LookaheadEnd); over > 0 {
+				extra = over
+			}
+		}
+		p.sbSetReadExtra(uint32(extra))
+	}
 	n := res.StateLen
 	if n < 0 || n > len(e.buf) {
 		// C asserts that the scanner serializes at most the buffer size

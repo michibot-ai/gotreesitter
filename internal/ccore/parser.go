@@ -299,6 +299,9 @@ func (p *Parser) reduce(version int, sym Symbol, count uint32, dynPrec int32, pr
 			removed++
 			continue
 		}
+		if sbOn {
+			sbSetKind("reduce")
+		}
 		parent := p.newNode(sym, children, productionID)
 		p.putBuf(slice.subtrees)
 		for i+1 < len(pop) {
@@ -311,6 +314,9 @@ func (p *Parser) reduce(version int, sym Symbol, count uint32, dynPrec int32, pr
 			nextChildren, p.trail2 = p.removeTrailingExtras(next.subtrees, p.trail2)
 			if p.selectChildren(parent, nextChildren) {
 				p.trailing, p.trail2 = p.trail2, p.trailing
+				if sbOn {
+					sbSetKind("reduce_alternative")
+				}
 				parent = p.newNode(sym, nextChildren, productionID)
 			} else {
 				p.trail2 = p.trail2[:0]
@@ -454,6 +460,9 @@ func (p *Parser) accept(version int, lookahead Handle) {
 				if tree&1 == 0 {
 					prodID = p.recMeta(tree).productionID
 				}
+				if sbOn {
+					sbSetKind("accept")
+				}
 				root = p.newNode(p.symbol(tree), spliced, prodID)
 				p.putBuf(spliced)
 				break
@@ -508,6 +517,9 @@ func (p *Parser) advance(version int, allowReuse bool, lastPosition uint32) bool
 	if f0On {
 		p.f0Advance(version, allowReuse, state, position, lastExternal)
 	}
+	if sbOn {
+		p.sbAdvance(version, allowReuse, state, position, lastExternal, lastPosition)
+	}
 	var lookahead Handle
 	var laSym Symbol
 	didReuse := false
@@ -537,7 +549,13 @@ func (p *Parser) advance(version int, allowReuse bool, lastPosition uint32) bool
 		if needsLex {
 			needsLex = false
 			var ok bool
+			if sbOn {
+				p.sbBeforeLex(version, state, position, lastExternal, lastPosition)
+			}
 			lookahead, ok = p.lex(version, state)
+			if sbOn {
+				p.sbAfterLex(lookahead)
+			}
 			if !ok {
 				if p.hasDeferredSkip() {
 					p.materializeDeferredSkip()
@@ -1010,6 +1028,10 @@ func (p *Parser) parseWith(src []byte, old Handle) (stop string) {
 	if f0On {
 		p.f0ParseBegin(old)
 		defer p.f0ParseEnd()
+	}
+	if sbOn {
+		p.sbParseBegin(old, src)
+		defer p.sbParseEnd()
 	}
 	attemptTokens, attemptCalls := 0, 0
 	if old != 0 && (p.shortcutOn || p.lengthShortcutOn) && p.includedRanges == nil {

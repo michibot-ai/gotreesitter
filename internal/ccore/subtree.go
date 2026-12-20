@@ -650,8 +650,12 @@ func (p *Parser) newLeaf(sym Symbol, padding, size Length, lookahead uint32, sta
 		if dependsOnColumn {
 			f |= inlDependsOnColumn
 		}
-		return Handle(f | uint64(sym)<<8 | uint64(state)<<16 | uint64(padding.col)<<32 |
+		h := Handle(f | uint64(sym)<<8 | uint64(state)<<16 | uint64(padding.col)<<32 |
 			uint64(padding.row)<<40 | uint64(lookahead)<<44 | uint64(padding.bytes)<<48 | uint64(size.bytes)<<56)
+		if sbOn {
+			p.sbLeafCreated(h, sym, padding, size, lookahead, state, keyword, external, dependsOnColumn)
+		}
+		return h
 	}
 	if p.hasDeferredSkip() {
 		// Preserve record ownership, reservation order and limit failures before
@@ -678,7 +682,11 @@ func (p *Parser) newLeaf(sym Symbol, padding, size Length, lookahead uint32, sta
 		fl |= heapDependsOnColumn
 	}
 	p.nLeaf++
-	return p.add(rec{padding: padding, size: size, lookaheadBytes: lookahead, symbol: sym, parseState: state, flags: fl})
+	h := p.add(rec{padding: padding, size: size, lookaheadBytes: lookahead, symbol: sym, parseState: state, flags: fl})
+	if sbOn {
+		p.sbLeafCreated(h, sym, padding, size, lookahead, state, keyword, external, dependsOnColumn)
+	}
+	return h
 }
 
 // ts_subtree_make_mut + ts_subtree_set_symbol (C/subtree.c).
@@ -755,6 +763,9 @@ func (p *Parser) newNodeRec(sym Symbol, children []Handle, productionID uint16) 
 	p.summarizeKids(self, m, children)
 	if self.size.bytes == 0 {
 		p.zeroNodes++ // see findMulti
+	}
+	if sbOn {
+		p.sbNodeCreated(h, sym, children, productionID)
 	}
 	return h, self
 }

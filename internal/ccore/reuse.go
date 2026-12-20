@@ -206,8 +206,14 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 				if p.logf != nil {
 					p.log("reusable_node_has_different_external_scanner_state symbol:%s", p.symName(sym))
 				}
+				if sbOn {
+					p.sbReuseObserve(version, result, sym, byteOffset, totalBytes, "scanner_state_mismatch")
+				}
 				p.rnAdvance()
 				continue
+			}
+			if sbOn {
+				p.sbReuseObserve(version, result, sym, byteOffset, totalBytes, "scanner_state_crossed")
 			}
 			if p.logf != nil {
 				p.log("reuse_node_across_scanner_state symbol:%s", p.symName(sym))
@@ -262,6 +268,30 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			if p.logf != nil {
 				p.log("cant_reuse_node_%s tree:%s", reason, p.symName(sym))
 			}
+			if sbOn {
+				rs := reason
+				if rs == "" {
+					switch {
+					case r != nil && r.flags&heapHasChanges != 0:
+						rs = "has_changes"
+					case sym == symError:
+						rs = "is_error"
+					case r != nil && r.flags&heapMissing != 0:
+						rs = "is_missing"
+					case r != nil:
+						rs = "is_fragile"
+					case uint64(result)&inlHasChanges != 0:
+						rs = "has_changes"
+					case uint64(result)&inlMissing != 0:
+						rs = "is_missing"
+					case reason == "contains_different_included_range":
+						rs = reason
+					default:
+						rs = "cant_reuse"
+					}
+				}
+				p.sbReuseObserve(version, result, sym, byteOffset, totalBytes, rs)
+			}
 			if r != nil && r.childCount > 0 {
 				first := p.kidSpan(r.childrenStart, r.childCount)[0]
 				if len(p.rn) == cap(p.rn) {
@@ -302,6 +332,9 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			if p.logf != nil {
 				p.log("cant_reuse_node symbol:%s, first_leaf_symbol:%s", p.symName(sym), p.symName(leafSym))
 			}
+			if sbOn {
+				p.sbReuseObserve(version, result, sym, byteOffset, totalBytes, "first_leaf_fields")
+			}
 			p.rnAdvancePastLeaf()
 			break
 		}
@@ -314,6 +347,9 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			p.largestReuse = totalBytes
 		}
 		*outLeafSym = leafSym
+		if sbOn {
+			p.sbReuseObserve(version, result, sym, byteOffset, totalBytes, "accepted")
+		}
 		if f0On {
 			p.f0ReuseSuccess(version, sym, byteOffset, totalBytes)
 		}

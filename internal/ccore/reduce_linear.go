@@ -54,6 +54,9 @@ func (p *Parser) reduceLinear(version int, sym Symbol, count uint32, dynPrec int
 	sliceVersion := p.addVersion(version, node)
 	var children []Handle
 	children, p.trailing = p.removeTrailingExtras(subs, p.trailing)
+	if sbOn {
+		sbSetKind("reduceLinear")
+	}
 	parent := p.newNode(sym, children, productionID)
 	p.putBuf(subs)
 	state := p.nodes[node].state
@@ -143,6 +146,9 @@ func (p *Parser) reduceLinearInPlace(sym Symbol, count uint32, dynPrec int32, pr
 	} else {
 		children = subs
 		p.trailing = p.trailing[:0]
+	}
+	if sbOn {
+		sbSetKind("reduceLinearInPlace")
 	}
 	parent, r := p.newNodeRec(sym, children, productionID)
 	if buf != nil {

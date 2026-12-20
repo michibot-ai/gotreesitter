@@ -17,6 +17,9 @@ type reduceAction struct { // C ReduceAction
 
 // C/subtree.c:245 ts_subtree_new_error.
 func (p *Parser) newErrorLeaf(padding, size Length, lookahead uint32, state uint16) Handle {
+	if sbOn {
+		sbSetKind("error_leaf")
+	}
 	h := p.newLeaf(symError, padding, size, lookahead, state, false, false, false)
 	p.rec(h).flags |= heapFragileLeft | heapFragileRight
 	return h
@@ -24,6 +27,9 @@ func (p *Parser) newErrorLeaf(padding, size Length, lookahead uint32, state uint
 
 // C/subtree.c ts_subtree_new_error_node.
 func (p *Parser) newErrorNode(children []Handle, extra bool) Handle {
+	if sbOn {
+		sbSetKind("error_node")
+	}
 	h := p.newNode(symError, children, 0)
 	if extra {
 		p.rec(h).flags |= heapExtra
@@ -33,6 +39,9 @@ func (p *Parser) newErrorNode(children []Handle, extra bool) Handle {
 
 // C/subtree.c ts_subtree_new_missing_leaf.
 func (p *Parser) newMissingLeaf(sym Symbol, state uint16, padding Length, lookahead uint32) Handle {
+	if sbOn {
+		sbSetKind("missing")
+	}
 	h := p.newLeaf(sym, padding, Length{}, lookahead, state, false, false, false)
 	if h&1 != 0 {
 		return h | Handle(inlMissing)
@@ -195,6 +204,9 @@ func (p *Parser) handleError(version int, lookahead Handle) {
 				}
 				lookaheadBytes := p.totalSize(lookahead).bytes + p.lookaheadBytes(lookahead)
 				withMissing := p.copyVersion(v)
+				if sbOn {
+					p.sbPendingOriginFromHead(v, state, position, "missing")
+				}
 				missingTree := p.newMissingLeaf(missing, state, padding, lookaheadBytes)
 				p.push(withMissing, missingTree, false, after)
 				if p.doAllPotentialReductions(withMissing, leafSym) {
@@ -345,6 +357,9 @@ func (p *Parser) recover(version int, lookahead Handle, lastPosition uint32, reu
 		if p.logf != nil {
 			p.log("recover_eof")
 		}
+		if sbOn {
+			p.sbPendingOriginFromHead(version, p.nodes[p.heads[version].node].state, position, "error_node_eof")
+		}
 		parent := p.newErrorNode(nil, false)
 		p.push(version, parent, false, 1)
 		p.accept(version, lookahead)
@@ -399,6 +414,9 @@ func (p *Parser) recover(version int, lookahead Handle, lastPosition uint32, reu
 }
 
 func (p *Parser) pushSkippedToken(version int, lookahead Handle, join bool) {
+	if sbOn {
+		sbSetKind("error_repeat")
+	}
 	errorRepeat := p.newNode(symErrorRepeat, []Handle{lookahead}, 0)
 	if join {
 		pop := p.iter(version, popCount, 1)
@@ -417,6 +435,9 @@ func (p *Parser) pushSkippedToken(version int, lookahead Handle, join bool) {
 			children = grow(&p.led, children, 1)
 		}
 		children = append(children, errorRepeat)
+		if sbOn {
+			sbSetKind("error_repeat_join")
+		}
 		errorRepeat = p.newNode(symErrorRepeat, children, 0)
 		p.putBuf(children)
 	}
