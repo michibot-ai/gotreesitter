@@ -141,6 +141,62 @@ func TestPart2TenLazyCaptureIdentity(t *testing.T) {
 		checkInSet(t, "canonical first", matches, set)
 	})
 
+	t.Run("live_cursor_interleaving", func(t *testing.T) {
+		view := newView(t)
+		defer view.Release()
+		root := view.RootNode()
+		curA := q.Exec(root, lang, src)
+		curA.SetByteRange(start, end)
+		first, ok := curA.NextMatch()
+		if !ok {
+			t.Fatal("cursor A produced no first match")
+		}
+		aMatches := []gts.QueryMatch{first}
+		curB := q.Exec(root, lang, src)
+		curB.SetByteRange(start, end)
+		var bMatches []gts.QueryMatch
+		for {
+			m, ok := curB.NextMatch()
+			if !ok {
+				break
+			}
+			bMatches = append(bMatches, m)
+		}
+		if len(bMatches) < 2 {
+			t.Fatalf("cursor B matches = %d, need at least 2", len(bMatches))
+		}
+		// While A is paused mid-stream, B has materialized every occurrence and
+		// the canonical traversal interns them. A must resume with the same
+		// pointers, not a second set of lazy views.
+		set := walkSet(root)
+		for {
+			m, ok := curA.NextMatch()
+			if !ok {
+				break
+			}
+			aMatches = append(aMatches, m)
+		}
+		if len(aMatches) != len(bMatches) {
+			t.Fatalf("cursor A matches %d, cursor B %d", len(aMatches), len(bMatches))
+		}
+		checkInSet(t, "cursor A", aMatches, set)
+		checkInSet(t, "cursor B", bMatches, set)
+		for i := range aMatches {
+			if len(aMatches[i].Captures) != len(bMatches[i].Captures) {
+				t.Fatalf("match %d capture count differs", i)
+			}
+			for j := range aMatches[i].Captures {
+				a, b := aMatches[i].Captures[j], bMatches[i].Captures[j]
+				if a.Node != b.Node {
+					t.Fatalf("match %d capture %d pointer differs across interleaved cursors: %p vs %p", i, j, a.Node, b.Node)
+				}
+				if a.Node.StartByte() != b.Node.StartByte() || a.Node.EndByte() != b.Node.EndByte() {
+					t.Fatalf("match %d capture %d range differs across interleaved cursors", i, j)
+				}
+			}
+		}
+	})
+
 	t.Run("same_capture_reacquisition", func(t *testing.T) {
 		view := newView(t)
 		defer view.Release()

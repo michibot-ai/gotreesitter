@@ -347,6 +347,12 @@ type QueryCursor struct {
 	coreWarm       bool
 	coreInitDone   bool
 	coreActive     bool
+	// Per-cursor path-trie cache for range-only captures (P1-03): occurrence
+	// ID -> persistent path ID, plus the resolved path ID of coreStartNode.
+	coreRangePrefixReady bool
+	coreRangePrefixOK    bool
+	coreRangePrefixID    uint32
+	coreOccPath          map[uint32]uint32
 
 	done bool
 }

@@ -4943,13 +4943,16 @@ func (o *treeOwner) materializeCaptures(
 }
 
 // materializeRangeCaptures builds query captures as range-only Node views
-// (part2-10 S-E). It reads StartByte/EndByte from the core node without
+// (part2-10 S-E, P1-03). It reads StartByte/EndByte from the core node without
 // resolving a path or interning headers. Every visible occurrence has one
-// unique *Node in the owner's path index, shared with canonical traversal, so
-// pointer identity is preserved across cursors and cold->warm interleavings;
-// any method other than StartByte/EndByte materializes through Node.canon().
-// Only used for patterns with no node predicates and no directives.
+// unique *Node in the owner's persistent path trie, shared with canonical
+// traversal, so pointer identity is preserved across cursors and cold->warm
+// interleavings. The cursor caches occurrence-ID -> path ID; a deep chain's
+// captures therefore insert only one trie edge per occurrence instead of
+// copying a root path per capture. Only used for patterns with no node
+// predicates and no directives.
 func (o *treeOwner) materializeRangeCaptures(
+	qc *QueryCursor,
 	cur *query.Cursor,
 	cq *query.Query,
 	startNode *Node,
@@ -4959,30 +4962,43 @@ func (o *treeOwner) materializeRangeCaptures(
 	dst []QueryCapture,
 ) []QueryCapture {
 	var prefixBuf [64]uint32
-	prefix, prefixOK := o.pathToRoot(startNode, prefixBuf[:0])
-	var pathBuf [128]uint32
 	o.mu.Lock()
+	if !qc.coreRangePrefixReady {
+		qc.coreRangePrefixReady = true
+		if startNode == o.root {
+			qc.coreRangePrefixID = 0
+			qc.coreRangePrefixOK = true
+		} else if prefix, ok := o.pathToRoot(startNode, prefixBuf[:0]); ok {
+			pid := o.viewPathForOrdsLocked(prefix)
+			e := &o.viewPaths[pid]
+			if e.node == nil {
+				e.node = startNode
+			}
+			if o.viewNodePath == nil {
+				o.viewNodePath = make(map[*Node]uint32, 8)
+			}
+			o.viewNodePath[startNode] = pid
+			qc.coreRangePrefixID = pid
+			qc.coreRangePrefixOK = true
+		}
+	}
+	if qc.coreRangePrefixOK && qc.coreOccPath == nil {
+		qc.coreOccPath = make(map[uint32]uint32, 16)
+	}
 	var created int64
 	for _, c := range srcCaps {
 		var n *Node
 		if ccoreSameNode(c.Node, startVal) {
 			n = startNode
 		} else {
-			if prefixOK && cur != nil && c.Node.Ordinal != 0 {
-				var ordBuf [64]uint32
-				if ords, ok := cur.OccurrencePath(c.Node, ordBuf[:0]); ok && len(ords) > 0 {
-					n = o.canonicalAtPathLocked(ords, startNode)
-					if n == nil {
-						path := ords
-						if len(prefix) > 0 {
-							path = append(append(pathBuf[:0], prefix...), ords...)
-						}
-						var made bool
-						n, made = o.lookupOrCreateViewPathLocked(path, hashNodePath(path), c.Node)
-						if made {
-							created++
-						}
+			if qc.coreRangePrefixOK && cur != nil && c.Node.Ordinal != 0 {
+				if pid, ok := o.occurrencePathIDLocked(cur, qc.coreRangePrefixID, c.Node.Ordinal, qc.coreOccPath); ok {
+					e := &o.viewPaths[pid]
+					if e.node == nil {
+						e.node = o.allocLazyLocked(c.Node)
+						created++
 					}
+					n = e.node
 				}
 			}
 			if n == nil {
@@ -5730,7 +5746,7 @@ func (c *QueryCursor) nextMatchCore() (QueryMatch, bool) {
 			if meta.hasNodePredicates || meta.hasDirectives || c.coreWarm {
 				c.coreCapSlab = o.materializeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
 			} else {
-				c.coreCapSlab = o.materializeRangeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
+				c.coreCapSlab = o.materializeRangeCaptures(c, cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
 			}
 			caps = c.coreCapSlab[start:len(c.coreCapSlab):len(c.coreCapSlab)]
 		}

@@ -409,6 +409,17 @@ func (c *Cursor) OccurrenceParent(node ccore.Node) (parentOccID, ord uint32, ok 
 	return step.parent, step.ord, true
 }
 
+// OccurrenceStep returns the recorded parent occurrence ID and visible-child
+// ordinal for an occurrence ID of this cursor. It lets callers share path
+// prefixes across captures without walking the full chain for every node.
+func (c *Cursor) OccurrenceStep(occID uint32) (parentOccID, ord uint32, ok bool) {
+	if c == nil || occID == 0 || int(occID) >= len(c.tc.occNodes) {
+		return 0, 0, false
+	}
+	step := c.tc.occNodes[occID]
+	return step.parent, step.ord, true
+}
+
 // OccurrencePath appends the visible-child ordinal path from the cursor's
 // Exec start node down to node, returning ok=true when node carries a recorded
 // occurrence identity from this cursor.
