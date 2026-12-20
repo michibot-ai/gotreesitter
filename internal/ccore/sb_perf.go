@@ -110,6 +110,49 @@ type sbCand struct {
 	originGlobBytes  int
 	originCacheBytes int
 	originGzipBytes  int
+	// Position-set comparison: every pre-existing origin at the same start
+	// position is compared against the live snapshot. posExact is an upper
+	// bound over that set, not a single selected origin.
+	posExact               bool
+	posMatchCount          int
+	posOriginTried         int
+	posSemanticMatches     int
+	posExactOriginID       int
+	posExactOriginParseID  int
+	posProtectedEqual      bool
+	posGSS, posLex, posCfg bool
+	posGlob, posCache      bool
+	// Strict creation-event association: candidate heap handle is joined to
+	// a relation row (same handle, symbol, start, earlier parse) and that
+	// relation's origin. Ambiguous or missing links are not exact.
+	strictStatus          string
+	strictOriginID        int
+	strictRelParseID      int
+	strictExact           bool
+	strictProtectedEqual  bool
+	strictGSS, strictLex  bool
+	strictCfg, strictGlob bool
+	strictCache           bool
+}
+
+type sbPosRel struct {
+	candID         int
+	parseID        int
+	symbol         Symbol
+	symName        string
+	start          uint32
+	end            uint32
+	originID       int
+	originParseID  int
+	originPos      uint32
+	originState    uint16
+	protectedEqual bool
+	protectedDiff  uint32
+	sourceMap      string
+	gss, lex       bool
+	cfg, glob      bool
+	cache          bool
+	strict         bool
 }
 
 type sbRelation struct {
@@ -197,6 +240,10 @@ type sbState struct {
 	lastReadExtra    uint32
 	curOriginAtPos   map[uint32]int
 	originAtPosAll   map[uint32]int
+	originsAtPos     map[uint32][]int
+	relByHandle      map[Handle][]int
+	posRels          []sbPosRel
+	posRelSeen       map[string]bool
 	cands            []*sbCand
 	candAtPos        map[uint32][]int
 	candsByHandle    map[Handle][]int
@@ -224,6 +271,9 @@ var sb = sbState{
 	candsByHandle:  map[Handle][]int{},
 	curOriginAtPos: map[uint32]int{},
 	originAtPosAll: map[uint32]int{},
+	originsAtPos:   map[uint32][]int{},
+	relByHandle:    map[Handle][]int{},
+	posRelSeen:     map[string]bool{},
 	handledAdopted: map[int]map[Handle]bool{},
 }
 
@@ -240,6 +290,9 @@ func SBReset() {
 		candsByHandle:  map[Handle][]int{},
 		curOriginAtPos: map[uint32]int{},
 		originAtPosAll: map[uint32]int{},
+		originsAtPos:   map[uint32][]int{},
+		relByHandle:    map[Handle][]int{},
+		posRelSeen:     map[string]bool{},
 		handledAdopted: map[int]map[Handle]bool{},
 	}
 }
@@ -618,6 +671,7 @@ func (p *Parser) sbCaptureOrigin(version int, state uint16, position uint32, las
 	sb.origins = append(sb.origins, o)
 	sb.originByID[o.id] = o
 	sb.originAtPosAll[position] = o.id
+	sb.originsAtPos[position] = append(sb.originsAtPos[position], o.id)
 	if capturePoint == "lex" || capturePoint == "missing" || capturePoint == "error_node_eof" {
 		sb.curOriginAtPos[position] = o.id
 	}
@@ -839,6 +893,45 @@ func sbClassList(m sbNodeMeta, top bool, errChildOfTop bool) (string, bool, bool
 	return strings.Join(parts, ","), selected, clean
 }
 
+func (sb *sbState) sbResolveStrict(c *sbCand, h Handle, sym Symbol, start uint32) {
+	c.strictStatus = "strict-no-link"
+	type key struct {
+		parseID  int
+		originID int
+	}
+	seen := map[key]bool{}
+	var rels []sbRelation
+	for _, ri := range sb.relByHandle[h] {
+		if ri < 0 || ri >= len(sb.relations) {
+			continue
+		}
+		r := sb.relations[ri]
+		if r.parseID >= c.parseID || r.symbol != sym || r.start != start {
+			continue
+		}
+		o := sb.originByID[r.originID]
+		if o == nil || o.parseID != r.parseID || o.position.bytes != start {
+			continue
+		}
+		k := key{r.parseID, r.originID}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		rels = append(rels, r)
+	}
+	switch len(rels) {
+	case 0:
+		return
+	case 1:
+		c.strictStatus = "strict-unique"
+		c.strictOriginID = rels[0].originID
+		c.strictRelParseID = rels[0].parseID
+	default:
+		c.strictStatus = "strict-ambiguous"
+	}
+}
+
 func (p *Parser) sbEnumerateOldTree(root Handle) {
 	t0 := sbNow()
 	ps := sb.parseByID[sb.parseID]
@@ -945,6 +1038,7 @@ func (p *Parser) sbEnumerateOldTree(root Handle) {
 				c.protectedDiff = diff
 				c.protectedEqual = diff == 0
 			}
+			sb.sbResolveStrict(c, it.h, m.sym, it.start)
 			sb.cands = append(sb.cands, c)
 			ci := len(sb.cands) - 1
 			sb.candAtPos[it.start] = append(sb.candAtPos[it.start], ci)
@@ -980,6 +1074,28 @@ func (p *Parser) sbEnumerateOldTree(root Handle) {
 	}
 }
 
+func sbProtCompare(c *sbCand, o *sbOrigin, curSrc []byte) (bool, uint32, string) {
+	op := sb.parseByID[o.parseID]
+	if op == nil || op.src == nil {
+		return false, 0, "unknown-old-source"
+	}
+	if len(op.src) != len(curSrc) {
+		return false, 0, "length-diff-unsupported"
+	}
+	if int(c.protectedEnd) > len(curSrc) || int(c.start) > len(curSrc) {
+		return false, 0, "range-out-of-bounds"
+	}
+	var diff uint32
+	a := op.src[c.start:c.protectedEnd]
+	b := curSrc[c.start:c.protectedEnd]
+	for i := range a {
+		if a[i] != b[i] {
+			diff++
+		}
+	}
+	return diff == 0, diff, "same-length-offset-identity"
+}
+
 func (p *Parser) sbAdvance(version int, allowReuse bool, state uint16, position uint32, lastExternal Handle, lastPosition uint32) {
 	if !sb.on {
 		return
@@ -992,13 +1108,17 @@ func (p *Parser) sbAdvance(version int, allowReuse bool, state uint16, position 
 	sb.lastAdvancePos = position
 	_ = allowReuse
 	_ = lastExternal
-	if len(sb.candAtPos[position]) == 0 {
+	cidx := sb.candAtPos[position]
+	if len(cidx) == 0 {
 		return
 	}
-	// Only compare if at least one candidate at this position has no exact match yet.
 	need := false
-	for _, ci := range sb.candAtPos[position] {
-		if ci < len(sb.cands) && !sb.cands[ci].exactMatch {
+	for _, ci := range cidx {
+		if ci < 0 || ci >= len(sb.cands) {
+			continue
+		}
+		c := sb.cands[ci]
+		if !c.exactMatch || !c.posExact || (c.strictStatus == "strict-unique" && !c.strictExact) {
 			need = true
 			break
 		}
@@ -1014,48 +1134,33 @@ func (p *Parser) sbAdvance(version int, allowReuse bool, state uint16, position 
 		ps.captureCount++
 		ps.captureNs += buildNs
 	}
-	// Group unique origins among unmatched candidates at this position.
-	originSeen := map[int]bool{}
-	for _, ci := range sb.candAtPos[position] {
-		if ci >= len(sb.cands) {
+	// Every pre-existing origin at this start position is a candidate
+	// checkpoint. Compare each snapshot once per live advance; candidate rows
+	// keep every matching origin (many-to-many), not only the last position key.
+	var oids []int
+	for _, oid := range sb.originsAtPos[position] {
+		o := sb.originByID[oid]
+		if o == nil || o.parseID >= sb.parseID {
 			continue
 		}
-		c := sb.cands[ci]
-		if c.exactMatch || !c.originValid {
-			continue
-		}
-		if originSeen[c.originID] {
-			continue
-		}
-		originSeen[c.originID] = true
-		o := sb.originByID[c.originID]
+		oids = append(oids, oid)
+	}
+	type cmpRes struct {
+		gss, lex, cfg, glob, cache bool
+	}
+	cmps := make(map[int]cmpRes, len(oids))
+	for _, oid := range oids {
+		o := sb.originByID[oid]
 		if o == nil {
 			continue
 		}
 		ct0 := sbNow()
-		gssEq := o.snap.gss == snap.gss
-		lexEq := o.snap.lex == snap.lex
-		cfgEq := o.snap.cfg == snap.cfg
-		globEq := o.snap.glob == snap.glob
-		cacheEq := o.snap.cache == snap.cache
-		if !cfgEq && sb.debugCfg == "" {
-			i := 0
-			for i < len(o.snap.cfg) && i < len(snap.cfg) && o.snap.cfg[i] == snap.cfg[i] {
-				i++
-			}
-			lo := i - 80
-			if lo < 0 {
-				lo = 0
-			}
-			hiOld, hiNew := i+160, i+160
-			if hiOld > len(o.snap.cfg) {
-				hiOld = len(o.snap.cfg)
-			}
-			if hiNew > len(snap.cfg) {
-				hiNew = len(snap.cfg)
-			}
-			sb.debugCfg = fmt.Sprintf("origin=%d parse=%d pos=%d state=%d first_diff=%d\nOLD[%d:%d]=%q\nNEW[%d:%d]=%q\nOLD_FULL=%s\nNEW_FULL=%s\n",
-				o.id, o.parseID, o.position.bytes, o.state, i, lo, hiOld, o.snap.cfg[lo:hiOld], lo, hiNew, snap.cfg[lo:hiNew], o.snap.cfg, snap.cfg)
+		cr := cmpRes{
+			gss:   o.snap.gss == snap.gss,
+			lex:   o.snap.lex == snap.lex,
+			cfg:   o.snap.cfg == snap.cfg,
+			glob:  o.snap.glob == snap.glob,
+			cache: o.snap.cache == snap.cache,
 		}
 		cmpNs := sbNow() - ct0
 		if ps != nil {
@@ -1063,36 +1168,127 @@ func (p *Parser) sbAdvance(version int, allowReuse bool, state uint16, position 
 			ps.compareNs += cmpNs
 			ps.lookups++
 		}
-		for _, cj := range sb.candAtPos[position] {
-			if cj >= len(sb.cands) {
-				continue
+		cmps[oid] = cr
+	}
+	for _, ci := range cidx {
+		if ci < 0 || ci >= len(sb.cands) {
+			continue
+		}
+		c := sb.cands[ci]
+		// Selected-origin exact: preserved as the original position-key
+		// observation (one chosen origin per candidate).
+		if !c.exactMatch {
+			if cr, ok := cmps[c.originID]; ok {
+				c.lookupCount++
+				if cr.gss {
+					c.gssMatch = true
+				}
+				if cr.lex {
+					c.lexMatch = true
+				}
+				if cr.cfg {
+					c.cfgMatch = true
+				}
+				if cr.glob {
+					c.globMatch = true
+				}
+				if cr.cache {
+					c.cacheMatch = true
+				}
+				if cr.gss && cr.lex && cr.cfg && cr.glob && c.protectedEqual {
+					c.exactMatch = true
+					c.eligible = true
+				}
+				c.bestStage = sbBestStage(c)
 			}
-			cc := sb.cands[cj]
-			if cc.originID != c.originID || cc.exactMatch {
-				continue
+		}
+		// Strict creation-event association: only a unique relation link to a
+		// pre-existing origin at the candidate's start position is evaluated.
+		if c.strictStatus == "strict-unique" && !c.strictExact {
+			if cr, ok := cmps[c.strictOriginID]; ok {
+				o := sb.originByID[c.strictOriginID]
+				if o != nil {
+					eq, _, _ := sbProtCompare(c, o, ps.src)
+					c.strictProtectedEqual = eq
+					if cr.gss {
+						c.strictGSS = true
+					}
+					if cr.lex {
+						c.strictLex = true
+					}
+					if cr.cfg {
+						c.strictCfg = true
+					}
+					if cr.glob {
+						c.strictGlob = true
+					}
+					if cr.cache {
+						c.strictCache = true
+					}
+					if cr.gss && cr.lex && cr.cfg && cr.glob && eq {
+						c.strictExact = true
+					}
+				}
 			}
-			cc.lookupCount++
-			cc.compareNs += cmpNs
-			if gssEq {
-				cc.gssMatch = true
+		}
+		// Position-set upper bound: compare against every pre-existing origin
+		// at this start position and retain every exact (candidate, origin)
+		// relation. Once a candidate has a witness, later live advances skip it.
+		if !c.posExact {
+			c.posOriginTried = len(oids)
+			c.posSemanticMatches = 0
+			for _, oid := range oids {
+				cr, ok := cmps[oid]
+				if !ok {
+					continue
+				}
+				if cr.gss {
+					c.posGSS = true
+				}
+				if cr.lex {
+					c.posLex = true
+				}
+				if cr.cfg {
+					c.posCfg = true
+				}
+				if cr.glob {
+					c.posGlob = true
+				}
+				if cr.cache {
+					c.posCache = true
+				}
+				if !(cr.gss && cr.lex && cr.cfg && cr.glob) {
+					continue
+				}
+				c.posSemanticMatches++
+				o := sb.originByID[oid]
+				if o == nil {
+					continue
+				}
+				eq, diff, srcMap := sbProtCompare(c, o, ps.src)
+				if !eq {
+					continue
+				}
+				c.posExact = true
+				c.posProtectedEqual = true
+				c.posMatchCount++
+				if c.posExactOriginID == 0 {
+					c.posExactOriginID = oid
+					c.posExactOriginParseID = o.parseID
+				}
+				key := fmt.Sprintf("%d:%d:%d", c.parseID, c.id, oid)
+				if !sb.posRelSeen[key] {
+					sb.posRelSeen[key] = true
+					sb.posRels = append(sb.posRels, sbPosRel{
+						candID: c.id, parseID: c.parseID, symbol: c.symbol, symName: c.symName,
+						start: c.start, end: c.end, originID: oid, originParseID: o.parseID,
+						originPos: o.position.bytes, originState: o.state,
+						protectedEqual: eq, protectedDiff: diff, sourceMap: srcMap,
+						gss: cr.gss, lex: cr.lex, cfg: cr.cfg, glob: cr.glob, cache: cr.cache,
+						strict: oid == c.strictOriginID,
+					})
+				}
 			}
-			if lexEq {
-				cc.lexMatch = true
-			}
-			if cfgEq {
-				cc.cfgMatch = true
-			}
-			if globEq {
-				cc.globMatch = true
-			}
-			if cacheEq {
-				cc.cacheMatch = true
-			}
-			if gssEq && lexEq && cfgEq && globEq && cc.protectedEqual {
-				cc.exactMatch = true
-				cc.eligible = true
-			}
-			cc.bestStage = sbBestStage(cc)
 		}
 	}
 }
@@ -1219,6 +1415,7 @@ func (p *Parser) sbLeafCreated(h Handle, sym Symbol, padding, size Length, looka
 		start:        start,
 	}
 	sb.relations = append(sb.relations, r)
+	sb.relByHandle[h] = append(sb.relByHandle[h], len(sb.relations)-1)
 	sb.storedBytes += 96
 	if ps := sb.parseByID[sb.parseID]; ps != nil {
 		ps.relations++
@@ -1307,6 +1504,7 @@ func (p *Parser) sbNodeCreated(h Handle, sym Symbol, children []Handle, producti
 		r.start = start
 	}
 	sb.relations = append(sb.relations, r)
+	sb.relByHandle[h] = append(sb.relByHandle[h], len(sb.relations)-1)
 	sb.storedBytes += 96
 	if ps := sb.parseByID[sb.parseID]; ps != nil {
 		ps.relations++
@@ -1412,6 +1610,10 @@ func SBDumpCandidates(w io.Writer) {
 		"origin_gss_bytes", "origin_lex_bytes", "origin_cfg_bytes", "origin_glob_bytes", "origin_cache_bytes", "origin_bytes_total", "origin_gzip_bytes",
 		"origin_stack_hash", "origin_heads", "origin_links", "origin_unique_paths", "origin_summary_count", "origin_ext_len", "origin_ext_hash",
 		"origin_lex_state", "origin_ext_lex_state", "origin_lookahead_present", "origin_cp_incomplete", "origin_capture_ns",
+		"strict_status", "strict_origin_id", "strict_rel_parse_id", "strict_exact", "strict_protected_equal",
+		"strict_gss_match", "strict_lex_match", "strict_cfg_match", "strict_glob_match", "strict_cache_match",
+		"pos_exact", "pos_match_count", "pos_origin_tried", "pos_semantic_matches", "pos_exact_origin_id", "pos_exact_origin_parse_id",
+		"pos_protected_equal", "pos_gss_match", "pos_lex_match", "pos_cfg_match", "pos_glob_match", "pos_cache_match",
 	}...)
 	fmt.Fprintln(w, strings.Join(cols, "	"))
 	gzipCache := map[int]int{}
@@ -1452,6 +1654,11 @@ func SBDumpCandidates(w io.Writer) {
 			fmt.Sprint(c.originGSSBytes + c.originLexBytes + c.originCfgBytes + c.originGlobBytes + c.originCacheBytes), fmt.Sprint(c.originGzipBytes),
 			stackHash, fmt.Sprint(oHeads), fmt.Sprint(oLinks), fmt.Sprint(oPaths), fmt.Sprint(oSum), fmt.Sprint(oExtLen), oExtHash,
 			fmt.Sprint(oLexState), fmt.Sprint(oExtLexState), fmt.Sprint(oLook), fmt.Sprint(oCP), fmt.Sprint(oCapNs),
+			c.strictStatus, fmt.Sprint(c.strictOriginID), fmt.Sprint(c.strictRelParseID), fmt.Sprint(c.strictExact), fmt.Sprint(c.strictProtectedEqual),
+			fmt.Sprint(c.strictGSS), fmt.Sprint(c.strictLex), fmt.Sprint(c.strictCfg), fmt.Sprint(c.strictGlob), fmt.Sprint(c.strictCache),
+			fmt.Sprint(c.posExact), fmt.Sprint(c.posMatchCount), fmt.Sprint(c.posOriginTried), fmt.Sprint(c.posSemanticMatches),
+			fmt.Sprint(c.posExactOriginID), fmt.Sprint(c.posExactOriginParseID), fmt.Sprint(c.posProtectedEqual),
+			fmt.Sprint(c.posGSS), fmt.Sprint(c.posLex), fmt.Sprint(c.posCfg), fmt.Sprint(c.posGlob), fmt.Sprint(c.posCache),
 		}
 		if o != nil {
 			row[27] = o.capturePoint
@@ -1477,6 +1684,50 @@ func SBDumpRelations(w io.Writer) {
 	}
 }
 
+func SBDumpStrictAssociation(w io.Writer) {
+	cols := append(sbProvHeader(), []string{
+		"candidate_id", "parse_id", "run", "handle", "symbol", "symbol_id", "start", "end", "total_bytes",
+		"strict_status", "strict_origin_id", "strict_rel_parse_id", "origin_pos", "origin_parse_id", "origin_state",
+		"strict_protected_equal", "strict_gss_match", "strict_lex_match", "strict_cfg_match", "strict_glob_match", "strict_cache_match", "strict_exact",
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "\t"))
+	for _, c := range sb.cands {
+		origPos, origParse, origState := uint32(0), 0, uint16(0)
+		if o := sb.originByID[c.strictOriginID]; o != nil {
+			origPos, origParse, origState = o.position.bytes, o.parseID, o.state
+		}
+		row := append(sbProvPrefix(c.run), []string{
+			fmt.Sprint(c.id), fmt.Sprint(c.parseID), c.run, fmt.Sprintf("%x", uint64(c.oldHandle)), c.symName, fmt.Sprint(c.symbol),
+			fmt.Sprint(c.start), fmt.Sprint(c.end), fmt.Sprint(c.totalBytes),
+			c.strictStatus, fmt.Sprint(c.strictOriginID), fmt.Sprint(c.strictRelParseID), fmt.Sprint(origPos), fmt.Sprint(origParse), fmt.Sprint(origState),
+			fmt.Sprint(c.strictProtectedEqual), fmt.Sprint(c.strictGSS), fmt.Sprint(c.strictLex), fmt.Sprint(c.strictCfg), fmt.Sprint(c.strictGlob), fmt.Sprint(c.strictCache), fmt.Sprint(c.strictExact),
+		}...)
+		fmt.Fprintln(w, strings.Join(row, "\t"))
+	}
+}
+
+func SBDumpPositionExactRelations(w io.Writer) {
+	cols := append(sbProvHeader(), []string{
+		"candidate_id", "parse_id", "run", "candidate_symbol", "candidate_symbol_id", "start", "end",
+		"origin_id", "origin_parse_id", "origin_pos", "origin_state", "protected_equal", "protected_diff_bytes", "source_map",
+		"gss_match", "lex_match", "cfg_match", "glob_match", "cache_match", "is_strict_origin",
+	}...)
+	fmt.Fprintln(w, strings.Join(cols, "\t"))
+	for _, r := range sb.posRels {
+		run := ""
+		if ps := sb.parseByID[r.parseID]; ps != nil {
+			run = ps.run
+		}
+		row := append(sbProvPrefix(run), []string{
+			fmt.Sprint(r.candID), fmt.Sprint(r.parseID), run, r.symName, fmt.Sprint(r.symbol), fmt.Sprint(r.start), fmt.Sprint(r.end),
+			fmt.Sprint(r.originID), fmt.Sprint(r.originParseID), fmt.Sprint(r.originPos), fmt.Sprint(r.originState),
+			fmt.Sprint(r.protectedEqual), fmt.Sprint(r.protectedDiff), r.sourceMap,
+			fmt.Sprint(r.gss), fmt.Sprint(r.lex), fmt.Sprint(r.cfg), fmt.Sprint(r.glob), fmt.Sprint(r.cache), fmt.Sprint(r.strict),
+		}...)
+		fmt.Fprintln(w, strings.Join(row, "\t"))
+	}
+}
+
 func SBDumpReuseAttempts(w io.Writer) {
 	cols := append(sbProvHeader(), []string{
 		"parse_id", "run", "handle", "position", "symbol", "symbol_id", "total_bytes", "reason",
@@ -1499,12 +1750,12 @@ func SBDumpDebug(w io.Writer) {
 	fmt.Fprint(w, sb.debugCfg)
 }
 
-func sbUnionBytes(rs []*sbCand, exactOnly bool) (total uint64, ranges int) {
+func sbUnionBytesPred(rs []*sbCand, keep func(*sbCand) bool) (total uint64, ranges int) {
 	type iv struct{ s, e uint32 }
 	var xs []iv
 	seen := map[iv]bool{}
 	for _, c := range rs {
-		if exactOnly && !c.exactMatch {
+		if !keep(c) {
 			continue
 		}
 		if c.end <= c.start {
@@ -1540,13 +1791,21 @@ func sbUnionBytes(rs []*sbCand, exactOnly bool) (total uint64, ranges int) {
 	return total, len(xs)
 }
 
+func sbUnionBytes(rs []*sbCand, exactOnly bool) (total uint64, ranges int) {
+	return sbUnionBytesPred(rs, func(c *sbCand) bool { return !exactOnly || c.exactMatch })
+}
+
 func SBDumpSummary(w io.Writer) {
 	for _, ps := range sb.parses {
 		var candSel, candExact, candEligible, candOriginValid, candProtEq int
 		var bytesSel, bytesExact, bytesEligible uint64
 		var gssN, lexN, cfgN, globN, sentinel int
+		var posExactN, posMultiN, strictUniqueN, strictAmbigN, strictNoLinkN, strictExactN int
+		var bytesPos, bytesStrict uint64
 		var parseCands []*sbCand
 		originsExact := map[int]bool{}
+		posOrigins := map[int]bool{}
+		strictOrigins := map[int]bool{}
 		for _, c := range sb.cands {
 			if c.parseID != ps.id {
 				continue
@@ -1581,19 +1840,54 @@ func SBDumpSummary(w io.Writer) {
 				candEligible++
 				bytesEligible += uint64(c.totalBytes)
 			}
+			if c.posExact {
+				posExactN++
+				bytesPos += uint64(c.totalBytes)
+				if c.posMatchCount > 1 {
+					posMultiN++
+				}
+				if o := sb.originByID[c.posExactOriginID]; o != nil {
+					posOrigins[c.posExactOriginID] = true
+				}
+			}
+			switch c.strictStatus {
+			case "strict-unique":
+				strictUniqueN++
+				if c.strictExact {
+					strictExactN++
+					bytesStrict += uint64(c.totalBytes)
+					strictOrigins[c.strictOriginID] = true
+				}
+			case "strict-ambiguous":
+				strictAmbigN++
+			default:
+				strictNoLinkN++
+			}
 			_ = sentinel
 		}
 		exactUnion, exactRanges := sbUnionBytes(parseCands, true)
+		posUnion, posRanges := sbUnionBytesPred(parseCands, func(c *sbCand) bool { return c.posExact })
+		strictUnion, strictRanges := sbUnionBytesPred(parseCands, func(c *sbCand) bool { return c.strictExact })
+		posRelN := 0
+		for _, r := range sb.posRels {
+			if r.parseID == ps.id {
+				posRelN++
+			}
+		}
 		fmt.Fprintf(w, "SBPARSE parse_id=%d run=%s old=%t src_len=%d src_rev=%s nodes_visited=%d candidates_selected=%d candidates_skipped=%d inline_skipped=%d origins=%d relations=%d capture_count=%d capture_ns=%d compare_count=%d compare_ns=%d lookup_count=%d source_check_ns=%d cp_incomplete=%d scan_stops=%d shifts=%d reductions=%d lex_calls=%d reused_nodes=%d reused_bytes=%d finished=%t has_error=%t\n",
 			ps.id, ps.run, ps.old, ps.srcLen, ps.srcRev, ps.nodesVisited, ps.candsSelected, ps.candsSkipped, ps.inlineSkipped, ps.origins, ps.relations,
 			ps.captureCount, ps.captureNs, ps.compareCount, ps.compareNs, ps.lookups, ps.sourceCheckNs, ps.cpIncomplete, ps.scanStops,
 			ps.shifts, ps.reductions, ps.lexCalls, ps.reusedNodes, ps.reusedBytes, ps.finished, ps.hasError)
 		fmt.Fprintf(w, "SBCAND_SUMMARY parse_id=%d run=%s candidates=%d candidate_bytes=%d origin_valid=%d protected_equal=%d gss_match=%d lexer_scanner_match=%d config_match=%d global_match=%d exact_match=%d exact_sum_bytes=%d exact_union_bytes=%d exact_distinct_ranges=%d exact_distinct_origins=%d eligible=%d eligible_sum_bytes=%d\n",
 			ps.id, ps.run, candSel, bytesSel, candOriginValid, candProtEq, gssN, lexN, cfgN, globN, candExact, bytesExact, exactUnion, exactRanges, len(originsExact), candEligible, bytesEligible)
+		fmt.Fprintf(w, "SBPOSITION_SUMMARY parse_id=%d run=%s pos_exact=%d pos_exact_sum_bytes=%d pos_exact_union_bytes=%d pos_exact_distinct_ranges=%d pos_exact_distinct_origins=%d pos_multi_match_candidates=%d pos_exact_relations=%d\n",
+			ps.id, ps.run, posExactN, bytesPos, posUnion, posRanges, len(posOrigins), posMultiN, posRelN)
+		fmt.Fprintf(w, "SBSTRICT_SUMMARY parse_id=%d run=%s candidates=%d strict_unique=%d strict_ambiguous=%d strict_no_link=%d strict_exact=%d strict_exact_sum_bytes=%d strict_exact_union_bytes=%d strict_exact_distinct_ranges=%d strict_exact_distinct_origins=%d\n",
+			ps.id, ps.run, candSel, strictUniqueN, strictAmbigN, strictNoLinkN, strictExactN, bytesStrict, strictUnion, strictRanges, len(strictOrigins))
 	}
 	// Global aggregate.
-	var cN, eN, elN int
-	var bN, beN, belN uint64
+	var cN, eN, elN, peN, seN int
+	var bN, beN, belN, bpeN, bseN uint64
 	for _, c := range sb.cands {
 		cN++
 		bN += uint64(c.totalBytes)
@@ -1605,9 +1899,17 @@ func SBDumpSummary(w io.Writer) {
 			elN++
 			belN += uint64(c.totalBytes)
 		}
+		if c.posExact {
+			peN++
+			bpeN += uint64(c.totalBytes)
+		}
+		if c.strictExact {
+			seN++
+			bseN += uint64(c.totalBytes)
+		}
 	}
-	fmt.Fprintf(w, "SBTOTAL parses=%d origins=%d relations=%d candidates=%d candidate_bytes=%d exact_match=%d exact_bytes=%d eligible=%d eligible_bytes=%d reuse_observations=%d stored_bytes_estimate=%d interner_entries=%d\n",
-		len(sb.parses), len(sb.origins), len(sb.relations), cN, bN, eN, beN, elN, belN, len(sb.reuseObs), sb.storedBytes, len(sb.interner))
+	fmt.Fprintf(w, "SBTOTAL parses=%d origins=%d relations=%d candidates=%d candidate_bytes=%d exact_match=%d exact_bytes=%d eligible=%d eligible_bytes=%d pos_exact=%d pos_exact_bytes=%d strict_exact=%d strict_exact_bytes=%d reuse_observations=%d stored_bytes_estimate=%d interner_entries=%d\n",
+		len(sb.parses), len(sb.origins), len(sb.relations), cN, bN, eN, beN, elN, belN, peN, bpeN, seN, bseN, len(sb.reuseObs), sb.storedBytes, len(sb.interner))
 }
 
 // keep sort imported for deterministic map-free reports added later

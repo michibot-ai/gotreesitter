@@ -22,6 +22,8 @@ func SBDumpCandidates(io.Writer)                             {}
 func SBDumpOrigins(io.Writer)                                {}
 func SBDumpRelations(io.Writer)                              {}
 func SBDumpReuseAttempts(io.Writer)                          {}
+func SBDumpStrictAssociation(io.Writer)                      {}
+func SBDumpPositionExactRelations(io.Writer)                 {}
 func SBDumpSummary(io.Writer)                                {}
 func SBDumpDebug(io.Writer)                                  {}
 func SBMemoryEstimate() int                                  { return 0 }

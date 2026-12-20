@@ -229,6 +229,8 @@ func TestSBDiagnostic(t *testing.T) {
 			{"candidates.tsv", func(f *os.File) { ccore.SBDumpCandidates(f) }},
 			{"relations.tsv", func(f *os.File) { ccore.SBDumpRelations(f) }},
 			{"reuse-attempts.tsv", func(f *os.File) { ccore.SBDumpReuseAttempts(f) }},
+			{"strict-association.tsv", func(f *os.File) { ccore.SBDumpStrictAssociation(f) }},
+			{"position-exact-relations.tsv", func(f *os.File) { ccore.SBDumpPositionExactRelations(f) }},
 			{"summary.txt", func(f *os.File) { ccore.SBDumpSummary(f) }},
 			{"config-diff.txt", func(f *os.File) { ccore.SBDumpDebug(f) }},
 		} {
