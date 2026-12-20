@@ -4735,6 +4735,10 @@ type ccoreNodeResolveCache struct {
 	parentOccID    uint32
 	parentOccValid bool
 	rd             ccore.NodeReader
+	pathReady      bool
+	pathPrefixID   uint32
+	pathPrefixOK   bool
+	occPath        map[uint32]uint32
 }
 
 // ccoreDescendPath finds the exact visible-node chain from cur down to target
@@ -4831,6 +4835,55 @@ func (o *treeOwner) resolveNode(cur *query.Cursor, startNode *Node, startVal cco
 	}
 	if target.Ordinal == 0 && ccoreSameNode(target, startVal) {
 		return startNode
+	}
+	if o.viewCount > 0 && cur != nil && target.Ordinal != 0 {
+		o.mu.Lock()
+		if cache != nil && !cache.pathReady {
+			cache.pathReady = true
+			if cache.occPath == nil {
+				cache.occPath = make(map[uint32]uint32, 16)
+			}
+			if startNode == o.root {
+				if len(o.viewPaths) == 0 {
+					o.viewPaths = []viewPathNode{{}}
+				}
+				if o.viewPaths[0].node == nil {
+					o.viewPaths[0].node = startNode
+				}
+				if o.viewNodePath == nil {
+					o.viewNodePath = make(map[*Node]uint32, 8)
+				}
+				o.viewNodePath[startNode] = 0
+				cache.pathPrefixID = 0
+				cache.pathPrefixOK = true
+			} else if prefix, ok := o.pathToRoot(startNode, nil); ok {
+				pid := o.viewPathForOrdsLocked(prefix)
+				e := &o.viewPaths[pid]
+				if e.node == nil {
+					e.node = startNode
+				}
+				if o.viewNodePath == nil {
+					o.viewNodePath = make(map[*Node]uint32, 8)
+				}
+				o.viewNodePath[startNode] = pid
+				cache.pathPrefixID = pid
+				cache.pathPrefixOK = true
+			}
+		}
+		if cache != nil && cache.pathPrefixOK {
+			if pid, ok := o.occurrencePathIDLocked(cur, cache.pathPrefixID, target.Ordinal, cache.occPath); ok {
+				e := &o.viewPaths[pid]
+				if e.node != nil {
+					n := e.node
+					o.mu.Unlock()
+					if n.isLazy() {
+						return n.canon()
+					}
+					return n
+				}
+			}
+		}
+		o.mu.Unlock()
 	}
 	if cur != nil && target.Ordinal != 0 {
 		if parentOcc, lastOrd, ok := cur.OccurrenceParent(target); ok {
@@ -4966,6 +5019,16 @@ func (o *treeOwner) materializeRangeCaptures(
 	if !qc.coreRangePrefixReady {
 		qc.coreRangePrefixReady = true
 		if startNode == o.root {
+			if len(o.viewPaths) == 0 {
+				o.viewPaths = []viewPathNode{{}}
+			}
+			if o.viewPaths[0].node == nil {
+				o.viewPaths[0].node = startNode
+			}
+			if o.viewNodePath == nil {
+				o.viewNodePath = make(map[*Node]uint32, 8)
+			}
+			o.viewNodePath[startNode] = 0
 			qc.coreRangePrefixID = 0
 			qc.coreRangePrefixOK = true
 		} else if prefix, ok := o.pathToRoot(startNode, prefixBuf[:0]); ok {
@@ -4996,7 +5059,16 @@ func (o *treeOwner) materializeRangeCaptures(
 					e := &o.viewPaths[pid]
 					if e.node == nil {
 						e.node = o.allocLazyLocked(c.Node)
+						if o.viewNodePath == nil {
+							o.viewNodePath = make(map[*Node]uint32, 8)
+						}
+						o.viewNodePath[e.node] = pid
 						created++
+					} else if e.node.parent == lazyNodeParent {
+						if o.viewNodePath == nil {
+							o.viewNodePath = make(map[*Node]uint32, 8)
+						}
+						o.viewNodePath[e.node] = pid
 					}
 					n = e.node
 				}

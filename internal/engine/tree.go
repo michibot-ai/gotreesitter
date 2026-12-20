@@ -181,10 +181,13 @@ func (o *treeOwner) nodeViewPathLocked(n *Node) (uint32, bool) {
 	if n == o.root {
 		return 0, true
 	}
+	if n.parent == lazyNodeParent {
+		return 0, false
+	}
 	if pid, ok := o.viewNodePath[n]; ok {
 		return pid, true
 	}
-	if n.parent == nil || n.parent == lazyNodeParent {
+	if n.parent == nil {
 		return 0, false
 	}
 	var buf [64]uint32
@@ -1174,6 +1177,122 @@ var lazyNodeParent = &Node{}
 // isLazy reports whether n is a range-only capture view awaiting canon().
 func (n *Node) isLazy() bool { return n != nil && n.parent == lazyNodeParent }
 
+// canonLazyFromPath promotes a lazy view using the persistent trie's reverse
+// *Node->path-ID mapping. It walks only the unresolved suffix of the trie
+// path, promoting each ancestor at most once; promoted ancestors are cached in
+// the trie entries, so calling Symbol()/Type() on every wildcard capture of a
+// deep chain is linear in the number of nodes rather than O(depth²).
+// Returns handled=false when n has no trie path (caller falls back to the
+// root-down descent). Caller must not hold o.mu.
+func (o *treeOwner) canonLazyFromPath(n *Node) (*Node, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.viewNodePath == nil {
+		return nil, false
+	}
+	pid, ok := o.viewNodePath[n]
+	if !ok || pid == 0 || int(pid) >= len(o.viewPaths) {
+		return nil, false
+	}
+	var idsBuf [64]uint32
+	ids := idsBuf[:0]
+	parent := o.root
+	for id := pid; id != 0; {
+		if int(id) >= len(o.viewPaths) {
+			return nil, false
+		}
+		e := &o.viewPaths[id]
+		if e.node != nil && e.node.parent != lazyNodeParent {
+			parent = e.node
+			if o.viewNodePath == nil {
+				o.viewNodePath = make(map[*Node]uint32, 8)
+			}
+			o.viewNodePath[parent] = id
+			break
+		}
+		ids = append(ids, id)
+		id = e.parent
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		cid := ids[i]
+		e := &o.viewPaths[cid]
+		if e.node != nil && e.node.parent != lazyNodeParent {
+			parent = e.node
+			if o.viewNodePath == nil {
+				o.viewNodePath = make(map[*Node]uint32, 8)
+			}
+			o.viewNodePath[parent] = cid
+			continue
+		}
+		if e.node != nil {
+			ex := e.node
+			key := nodeOccKey{parent: parent, ordinal: e.ord}
+			if cn := o.occ[key]; cn != nil {
+				e.node = cn
+				o.viewNodePath[cn] = cid
+				parent = cn
+				if ex == n {
+					n.parent = cn.parent
+					n.value = cn.value
+					n.owner = cn.owner
+					return cn, true
+				}
+				continue
+			}
+			c := ex.value
+			if c.Ordinal != e.ord {
+				var okChild bool
+				c, okChild = o.rd.Child(parent.value, e.ord)
+				if !okChild {
+					return nil, true
+				}
+			}
+			if o.occ == nil {
+				o.occ = make(map[nodeOccKey]*Node, 8)
+				o.kids = make(map[*Node][]*Node, 4)
+			}
+			created := o.adoptLazyLocked(ex, c, parent)
+			o.occ[key] = ex
+			if created {
+				o.kids[parent] = append(o.kids[parent], ex)
+			}
+			o.viewNodePath[ex] = cid
+			parent = ex
+			if ex == n {
+				return ex, true
+			}
+			continue
+		}
+		key := nodeOccKey{parent: parent, ordinal: e.ord}
+		if cn := o.occ[key]; cn != nil {
+			e.node = cn
+			if o.viewNodePath == nil {
+				o.viewNodePath = make(map[*Node]uint32, 8)
+			}
+			o.viewNodePath[cn] = cid
+			parent = cn
+			continue
+		}
+		c, okChild := o.rd.Child(parent.value, e.ord)
+		if !okChild {
+			return nil, true
+		}
+		cn := o.internAtViewPathLocked(c, parent, e.parent)
+		parent = cn
+	}
+	if n.parent != lazyNodeParent {
+		return n, true
+	}
+	if e := &o.viewPaths[pid]; e.node != nil {
+		cn := e.node
+		n.parent = cn.parent
+		n.value = cn.value
+		n.owner = cn.owner
+		return cn, true
+	}
+	return nil, true
+}
+
 // canon resolves a range-only capture view into its canonical interned Node.
 // Ordinary (non-lazy) nodes return themselves unchanged.
 func (n *Node) canon() *Node {
@@ -1188,6 +1307,13 @@ func (n *Node) canon() *Node {
 	if ccoreSameNode(n.value, o.root.value) {
 		n.parent = o.root.parent
 		return o.root
+	}
+	if out, handled := o.canonLazyFromPath(n); handled {
+		if out == nil {
+			n.parent = nil
+			return n
+		}
+		return out
 	}
 	targetEnd := o.rd.EndByte(n.value)
 	var pathBuf [64]ccore.Node
