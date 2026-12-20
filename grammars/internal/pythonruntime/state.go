@@ -37,6 +37,13 @@ type State struct {
 	Indents                  []uint16
 	Delimiters               []Delimiter
 	InsideInterpolatedString bool
+
+	// lastSerialized is the byte string this state last serialized to, and
+	// hasLastSerialized says whether it is valid. Deserialize may skip the
+	// decode when the incoming snapshot is byte-identical: the decode is a
+	// pure function of the bytes, so the state already holds its result.
+	lastSerialized    []byte
+	hasLastSerialized bool
 }
 
 // Python scanner state bytes are the bytes of the pinned C scanners

@@ -1,6 +1,8 @@
 package pythonruntime
 
 import (
+	"bytes"
+
 	gotreesitter "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/internal/scanmode"
 	"slices"
@@ -111,11 +113,26 @@ func (PythonExternalScanner) Create() any {
 func (PythonExternalScanner) Destroy(payload any) {}
 
 func (PythonExternalScanner) Serialize(payload any, buf []byte) int {
-	return SerializeState(payload.(*State), buf)
+	s := payload.(*State)
+	n := SerializeState(s, buf)
+	if n >= 0 && n <= len(buf) {
+		// After Serialize the payload is exactly the state those bytes name,
+		// so a later Deserialize with the same bytes has nothing to do.
+		s.lastSerialized = append(s.lastSerialized[:0], buf[:n]...)
+		s.hasLastSerialized = true
+	} else {
+		s.hasLastSerialized = false
+	}
+	return n
 }
 
 func (PythonExternalScanner) Deserialize(payload any, buf []byte) {
-	DeserializeState(payload.(*State), buf)
+	s := payload.(*State)
+	if s.hasLastSerialized && bytes.Equal(buf, s.lastSerialized) {
+		return
+	}
+	DeserializeState(s, buf)
+	s.hasLastSerialized = false
 }
 
 // SupportsIncrementalReuse enables checkpoint-authenticated subtree reuse.
