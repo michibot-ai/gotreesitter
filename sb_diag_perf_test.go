@@ -214,6 +214,7 @@ func TestSBDiagnostic(t *testing.T) {
 		ccore.SBReset()
 		// Re-enable after Reset (Reset does not change the flag).
 		ccore.SBEnable(true)
+		sbWriteProvenance(t)
 		sbRunSequence(t, src, true, "capture", nil, nil, true)
 		elapsed := time.Since(start)
 		ccore.SBEnable(false)
