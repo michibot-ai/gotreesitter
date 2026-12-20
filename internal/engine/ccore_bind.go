@@ -4942,6 +4942,54 @@ func (o *treeOwner) materializeCaptures(
 	return dst
 }
 
+// lazyNodeKey identifies a core occurrence for the range-only capture path.
+type lazyNodeKey struct {
+	H       ccore.Handle
+	Ordinal uint32
+	Start   uint32
+}
+
+// materializeRangeCaptures builds query captures as range-only Node views
+// (part2-10 S-E). It reads StartByte/EndByte from the core node without
+// resolving a path or interning headers; any method other than StartByte /
+// EndByte materializes the canonical node on demand through Node.canon().
+// Only used for patterns with no node predicates and no directives.
+func (o *treeOwner) materializeRangeCaptures(
+	cq *query.Query,
+	startNode *Node,
+	startVal ccore.Node,
+	srcCaps []query.NodeCapture,
+	cache *map[lazyNodeKey]*Node,
+	dst []QueryCapture,
+) []QueryCapture {
+	for _, c := range srcCaps {
+		var n *Node
+		if ccoreSameNode(c.Node, startVal) {
+			n = startNode
+		} else {
+			if *cache == nil {
+				*cache = make(map[lazyNodeKey]*Node, 16)
+			}
+			key := lazyNodeKey{H: c.Node.H, Ordinal: c.Node.Ordinal, Start: c.Node.Start.Bytes()}
+			if ln := (*cache)[key]; ln != nil {
+				n = ln
+			} else {
+				n = &Node{
+					owner:  o,
+					parent: lazyNodeParent,
+					value:  c.Node,
+				}
+				(*cache)[key] = n
+			}
+		}
+		dst = append(dst, QueryCapture{
+			CaptureName: cq.CaptureNameForID(uint32(c.Index)),
+			Node:        n,
+		})
+	}
+	return dst
+}
+
 func installOwnerArmPredFilter(
 	cur *query.Cursor,
 	o *treeOwner,
@@ -5572,6 +5620,7 @@ func (c *QueryCursor) initCore() bool {
 			installOwnerArmPredFilter(cur, o, c.query, cq, armPreds, c.coreStartNode, startVal, c.lang, c.source)
 		}
 		c.coreStartVal = startVal
+		c.coreWarm = o.hasInternedNodes()
 		c.coreQuery = cq
 		c.coreMeta = metaList
 		c.coreArmPreds = armPreds
@@ -5659,7 +5708,11 @@ func (c *QueryCursor) nextMatchCore() (QueryMatch, bool) {
 				c.coreCapSlab = make([]QueryCapture, 0, max(need, 64))
 				start = 0
 			}
-			c.coreCapSlab = o.materializeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
+			if meta.hasNodePredicates || meta.hasDirectives || c.coreWarm {
+				c.coreCapSlab = o.materializeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.coreCapSlab)
+			} else {
+				c.coreCapSlab = o.materializeRangeCaptures(cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreLazyNodes, c.coreCapSlab)
+			}
 			caps = c.coreCapSlab[start:len(c.coreCapSlab):len(c.coreCapSlab)]
 		}
 

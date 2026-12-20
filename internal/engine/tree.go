@@ -234,6 +234,17 @@ func (o *treeOwner) isLiveCore() bool {
 	return o != nil && o.synthetic == nil && o.ct != nil && o.rd.S != nil && !o.released.Load()
 }
 
+// hasInternedNodes reports whether any visible occurrence is already interned.
+func (o *treeOwner) hasInternedNodes() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.RLock()
+	n := len(o.occ) > 0
+	o.mu.RUnlock()
+	return n
+}
+
 func (o *treeOwner) canUseDirectCore() bool {
 	return o.isLiveCore() && o.overlay == nil && o.offset == nil
 }
@@ -869,7 +880,78 @@ func newSyntheticOwner(s *syntheticNode) *treeOwner {
 	return &treeOwner{synthetic: s}
 }
 
+// lazyNodeParent marks a range-only query capture Node that has not been
+// interned yet (part2-10 S-E). Using the parent field as the marker keeps Node
+// at exactly 64 bytes (TestNodeLayoutSizeBudget) and adds no allocation field.
+var lazyNodeParent = &Node{}
+
+// isLazy reports whether n is a range-only capture view awaiting canon().
+func (n *Node) isLazy() bool { return n != nil && n.parent == lazyNodeParent }
+
+// canon resolves a range-only capture view into its canonical interned Node.
+// Ordinary (non-lazy) nodes return themselves unchanged.
+func (n *Node) canon() *Node {
+	if n == nil || n.parent != lazyNodeParent {
+		return n
+	}
+	o := n.owner
+	if o == nil || !o.isLiveCore() || n.value.H == 0 || o.root == nil {
+		n.parent = nil
+		return n
+	}
+	if ccoreSameNode(n.value, o.root.value) {
+		n.parent = o.root.parent
+		return o.root
+	}
+	targetEnd := o.rd.EndByte(n.value)
+	var pathBuf [64]ccore.Node
+	path := pathBuf[:0]
+	if !ccoreDescendPath(o.rd, o.root.value, n.value, targetEnd, 0, 0, &path) {
+		n.parent = nil
+		return n
+	}
+	parent := o.root
+	for i := range path {
+		ord := path[i].Ordinal
+		if i == len(path)-1 {
+			o.mu.Lock()
+			if o.occ == nil {
+				o.occ = make(map[nodeOccKey]*Node, 8)
+				o.kids = make(map[*Node][]*Node, 4)
+			}
+			key := nodeOccKey{parent: parent, ordinal: ord}
+			if ex := o.occ[key]; ex != nil {
+				o.mu.Unlock()
+				n.parent = ex.parent
+				n.value = ex.value
+				n.owner = ex.owner
+				return ex
+			}
+			n.parent = parent
+			n.value = path[i]
+			o.occ[key] = n
+			o.kids[parent] = append(o.kids[parent], n)
+			o.made.Add(1)
+			ccoreViewsMade.Add(1)
+			o.mu.Unlock()
+			return n
+		}
+		next := o.lookupOcc(parent, ord)
+		if next == nil {
+			next = parent.Child(int(ord))
+			if next == nil {
+				n.parent = nil
+				return n
+			}
+		}
+		parent = next
+	}
+	n.parent = nil
+	return n
+}
+
 func (n *Node) supertypeMask() uint32 {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -880,6 +962,7 @@ func (n *Node) supertypeMask() uint32 {
 }
 
 func (n *Node) hasSupertype(lang *Language, supertype Symbol) bool {
+	n = n.canon()
 	bit := lang.supertypeBit(supertype)
 	return bit != 0 && n.supertypeMask()&bit != 0
 }
@@ -891,6 +974,7 @@ func (n *Node) hasError() bool  { return n.HasError() }
 func (n *Node) dirty() bool     { return n.HasChanges() }
 
 func (n *Node) setSyntheticFlag(flag nodeFlags, enabled bool) {
+	n = n.canon()
 	if n == nil {
 		return
 	}
@@ -912,6 +996,7 @@ func (n *Node) setNamed(v bool)   { n.setSyntheticFlag(nodeFlagNamed, v) }
 func (n *Node) setExtra(v bool)   { n.setSyntheticFlag(nodeFlagExtra, v) }
 func (n *Node) setMissing(v bool) { n.setSyntheticFlag(nodeFlagMissing, v) }
 func (n *Node) setHasError(v bool) {
+	n = n.canon()
 	if n != nil && n.owner != nil && n.owner.synthetic == nil {
 		if n == n.owner.root {
 			n.owner.rootForceHasError.Store(v)
@@ -1120,6 +1205,7 @@ func (rt ParseRuntime) Summary() string {
 
 // Symbol returns the node's grammar symbol. Returns 0 for a nil node.
 func (n *Node) Symbol() Symbol {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1136,6 +1222,7 @@ func (n *Node) Symbol() Symbol {
 // ParseState returns the parser state associated with this node. Returns 0
 // for a nil node.
 func (n *Node) ParseState() StateID {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1156,6 +1243,7 @@ func (n *Node) ParseState() StateID {
 // PreGotoState returns the parse state recorded for this node. Returns 0 for
 // a nil node or a fragile node without a state.
 func (n *Node) PreGotoState() StateID {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1175,6 +1263,7 @@ func (n *Node) PreGotoState() StateID {
 
 // IsNamed reports whether this is a named node. Returns false for a nil node.
 func (n *Node) IsNamed() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1190,6 +1279,7 @@ func (n *Node) IsNamed() bool {
 
 // IsExtra reports whether this node was marked as extra syntax.
 func (n *Node) IsExtra() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1205,6 +1295,7 @@ func (n *Node) IsExtra() bool {
 
 // IsMissing reports whether this node was inserted by error recovery.
 func (n *Node) IsMissing() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1220,11 +1311,13 @@ func (n *Node) IsMissing() bool {
 
 // IsError reports whether this node is an explicit error node.
 func (n *Node) IsError() bool {
+	n = n.canon()
 	return n != nil && n.Symbol() == errorSymbol
 }
 
 // HasError reports whether this node or any descendant contains a parse error.
 func (n *Node) HasError() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1244,6 +1337,7 @@ func (n *Node) HasError() bool {
 // HasErrorOrMissing reports whether this node or a descendant contains an
 // ERROR or MISSING node.
 func (n *Node) HasErrorOrMissing() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1297,6 +1391,7 @@ func (n *Node) HasErrorOrMissing() bool {
 
 // HasChanges reports whether this node was marked dirty by Tree.Edit.
 func (n *Node) HasChanges() bool {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return false
 	}
@@ -1317,6 +1412,19 @@ func (n *Node) HasChanges() bool {
 
 // StartByte returns the byte offset where this node begins.
 func (n *Node) StartByte() uint32 {
+	if n != nil && n.parent == lazyNodeParent {
+		o := n.owner
+		if o == nil || !o.isLiveCore() || n.value.H == 0 {
+			return 0
+		}
+		if o.overlay == nil && o.offset == nil {
+			return n.value.Start.Bytes()
+		}
+		n = n.canon()
+		if n == nil || n.owner == nil {
+			return 0
+		}
+	}
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1341,6 +1449,19 @@ func (n *Node) StartByte() uint32 {
 
 // EndByte returns the byte offset where this node ends (exclusive).
 func (n *Node) EndByte() uint32 {
+	if n != nil && n.parent == lazyNodeParent {
+		o := n.owner
+		if o == nil || !o.isLiveCore() || n.value.H == 0 {
+			return 0
+		}
+		if o.overlay == nil && o.offset == nil {
+			return o.rd.EndByte(n.value)
+		}
+		n = n.canon()
+		if n == nil || n.owner == nil {
+			return 0
+		}
+	}
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1365,6 +1486,7 @@ func (n *Node) EndByte() uint32 {
 
 // StartPoint returns the row/column position where this node begins.
 func (n *Node) StartPoint() Point {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return Point{}
 	}
@@ -1385,6 +1507,7 @@ func (n *Node) StartPoint() Point {
 
 // EndPoint returns the row/column position where this node ends.
 func (n *Node) EndPoint() Point {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return Point{}
 	}
@@ -1405,6 +1528,7 @@ func (n *Node) EndPoint() Point {
 
 // Range returns the full span of this node as a Range.
 func (n *Node) Range() Range {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return Range{}
 	}
@@ -1435,6 +1559,7 @@ func (n *Node) Range() Range {
 
 // Parent returns this node's parent, or nil if it is the root.
 func (n *Node) Parent() *Node {
+	n = n.canon()
 	if n == nil {
 		return nil
 	}
@@ -1443,6 +1568,7 @@ func (n *Node) Parent() *Node {
 
 // ChildCount returns the number of children (both named and anonymous).
 func (n *Node) ChildCount() int {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1458,6 +1584,7 @@ func (n *Node) ChildCount() int {
 
 // Child returns the i-th child, or nil if i is out of range.
 func (n *Node) Child(i int) *Node {
+	n = n.canon()
 	if n == nil || n.owner == nil || i < 0 {
 		return nil
 	}
@@ -1484,6 +1611,7 @@ func (n *Node) Child(i int) *Node {
 // NextSibling returns the next sibling node, or nil when this is the last child
 // or has no parent.
 func (n *Node) NextSibling() *Node {
+	n = n.canon()
 	if n == nil || n.parent == nil {
 		return nil
 	}
@@ -1516,6 +1644,7 @@ func (n *Node) NextSibling() *Node {
 // PrevSibling returns the previous sibling node, or nil when this is the first
 // child or has no parent.
 func (n *Node) PrevSibling() *Node {
+	n = n.canon()
 	if n == nil || n.parent == nil {
 		return nil
 	}
@@ -1550,6 +1679,7 @@ func (n *Node) PrevSibling() *Node {
 
 // NamedChildCount returns the number of named children.
 func (n *Node) NamedChildCount() int {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return 0
 	}
@@ -1572,6 +1702,7 @@ func (n *Node) NamedChildCount() int {
 // NamedChild returns the i-th named child (skipping anonymous children),
 // or nil if i is out of range.
 func (n *Node) NamedChild(i int) *Node {
+	n = n.canon()
 	if n == nil || n.owner == nil || i < 0 {
 		return nil
 	}
@@ -1617,6 +1748,7 @@ func (n *Node) NamedChild(i int) *Node {
 // ChildByFieldName returns the first child assigned to the given field name,
 // or nil if no child has that field.
 func (n *Node) ChildByFieldName(name string, lang *Language) *Node {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return nil
 	}
@@ -1657,6 +1789,7 @@ func (n *Node) ChildByFieldName(name string, lang *Language) *Node {
 // FieldNameForChild returns the field name assigned to the i-th child,
 // or an empty string when no field is assigned.
 func (n *Node) FieldNameForChild(i int, lang *Language) string {
+	n = n.canon()
 	if n == nil || lang == nil || i < 0 || i >= n.ChildCount() {
 		return ""
 	}
@@ -1669,6 +1802,7 @@ func (n *Node) FieldNameForChild(i int, lang *Language) string {
 
 // Children returns a slice of all children.
 func (n *Node) Children() []*Node {
+	n = n.canon()
 	if n == nil || n.owner == nil {
 		return nil
 	}
@@ -1689,6 +1823,7 @@ func (n *Node) Children() []*Node {
 
 // SExpr returns a tree-sitter-style S-expression for this node.
 func (n *Node) SExpr(lang *Language) string {
+	n = n.canon()
 	if n == nil || lang == nil {
 		return ""
 	}
@@ -1807,6 +1942,7 @@ func sexprWriteSynthetic(n *Node, lang *Language, b *strings.Builder) {
 
 // Text returns the source text covered by this node.
 func (n *Node) Text(source []byte) string {
+	n = n.canon()
 	if n == nil {
 		return ""
 	}
@@ -1820,6 +1956,7 @@ func (n *Node) Text(source []byte) string {
 
 // Type returns the node's type name from the language.
 func (n *Node) Type(lang *Language) string {
+	n = n.canon()
 	if n == nil || lang == nil {
 		return ""
 	}
@@ -1848,10 +1985,12 @@ func pointLessOrEqual(a, b Point) bool {
 }
 
 func (n *Node) containsByteRange(startByte, endByte uint32) bool {
+	n = n.canon()
 	return startByte >= n.StartByte() && endByte <= n.EndByte()
 }
 
 func (n *Node) descendantForByteRange(startByte, endByte uint32, namedOnly bool) *Node {
+	n = n.canon()
 	if n == nil || endByte < startByte {
 		return nil
 	}
@@ -1946,6 +2085,7 @@ func descendantForByteRangeCore(o *treeOwner, start *Node, startByte, endByte ui
 }
 
 func (n *Node) descendantForByteRangeContained(startByte, endByte uint32, namedOnly bool) *Node {
+	n = n.canon()
 	if n == nil || endByte < startByte || !n.containsByteRange(startByte, endByte) {
 		return nil
 	}
@@ -2027,6 +2167,7 @@ func descendantForByteRangeContainedCore(o *treeOwner, start *Node, startByte, e
 }
 
 func (n *Node) descendantForPointRange(startPoint, endPoint Point, namedOnly bool) *Node {
+	n = n.canon()
 	if n == nil || pointLessThan(endPoint, startPoint) {
 		return nil
 	}
@@ -2123,11 +2264,13 @@ func descendantForPointRangeCore(o *treeOwner, start *Node, startPoint, endPoint
 
 // DescendantForByteRange returns the smallest descendant covering [startByte, endByte].
 func (n *Node) DescendantForByteRange(startByte, endByte uint32) *Node {
+	n = n.canon()
 	return n.descendantForByteRange(startByte, endByte, false)
 }
 
 // NodeAtByte returns the smallest descendant that contains byteOffset.
 func (n *Node) NodeAtByte(byteOffset uint32) *Node {
+	n = n.canon()
 	if n == nil {
 		return nil
 	}
@@ -2144,11 +2287,13 @@ func (n *Node) NodeAtByte(byteOffset uint32) *Node {
 
 // NamedDescendantForByteRange returns the smallest named descendant covering [startByte, endByte].
 func (n *Node) NamedDescendantForByteRange(startByte, endByte uint32) *Node {
+	n = n.canon()
 	return n.descendantForByteRange(startByte, endByte, true)
 }
 
 // NamedNodeAtByte returns the smallest named descendant that contains byteOffset.
 func (n *Node) NamedNodeAtByte(byteOffset uint32) *Node {
+	n = n.canon()
 	if n == nil {
 		return nil
 	}
@@ -2165,11 +2310,13 @@ func (n *Node) NamedNodeAtByte(byteOffset uint32) *Node {
 
 // DescendantForPointRange returns the smallest descendant covering [startPoint, endPoint].
 func (n *Node) DescendantForPointRange(startPoint, endPoint Point) *Node {
+	n = n.canon()
 	return n.descendantForPointRange(startPoint, endPoint, false)
 }
 
 // NamedDescendantForPointRange returns the smallest named descendant covering [startPoint, endPoint].
 func (n *Node) NamedDescendantForPointRange(startPoint, endPoint Point) *Node {
+	n = n.canon()
 	return n.descendantForPointRange(startPoint, endPoint, true)
 }
 
@@ -2968,6 +3115,7 @@ func (t *Tree) EditUTF16(edit UTF16Edit, newSource []uint16) bool {
 // Unlike Tree.Edit, Node.Edit ignores trivial no-op edits and does not append
 // to Tree.Edits(), while dropping core incremental reuse on core-backed trees.
 func (n *Node) Edit(edit InputEdit) {
+	n = n.canon()
 	if n == nil || inputEditIsNoop(edit) {
 		return
 	}

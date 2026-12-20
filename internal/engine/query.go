@@ -344,6 +344,8 @@ type QueryCursor struct {
 	coreNodeCursor         *rootNodeQueryCursor
 	coreCache              ccoreNodeResolveCache
 	coreCapSlab            []QueryCapture
+	coreLazyNodes          map[lazyNodeKey]*Node
+	coreWarm               bool
 	coreInitDone   bool
 	coreActive     bool
 
