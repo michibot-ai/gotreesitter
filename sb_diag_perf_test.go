@@ -117,6 +117,7 @@ func sbRunSequence(t *testing.T, src []byte, probe bool, label string, dump *str
 	if probe {
 		ccore.SBReset()
 		ccore.SBEnable(true)
+		sbWriteProvenance(t)
 		ccore.SBSetRunLabel(label + "-initial")
 	}
 	t0 := time.Now()
