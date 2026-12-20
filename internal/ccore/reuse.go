@@ -193,11 +193,22 @@ func (p *Parser) reuseNode(version int, state *uint16, position uint32, lastExte
 			continue
 		}
 		if p.ext.active && !p.extStateEq(p.rnLastExt, lastExternal) {
-			if p.logf != nil {
-				p.log("reusable_node_has_different_external_scanner_state symbol:%s", p.symName(sym))
+			// B/C-B: a candidate that holds no external token cannot move the
+			// scanner state, so the state the old parse had before it is not
+			// what the reused tree carries. Reusing it leaves the head's own
+			// lastExternal in place (extShift does not run for a subtree with
+			// no external tokens), and the parse state at the candidate's start
+			// is still checked by canReuseFirstLeafFields below.
+			if p.hasExternalTokens(result) {
+				if p.logf != nil {
+					p.log("reusable_node_has_different_external_scanner_state symbol:%s", p.symName(sym))
+				}
+				p.rnAdvance()
+				continue
 			}
-			p.rnAdvance()
-			continue
+			if p.logf != nil {
+				p.log("reuse_node_across_scanner_state symbol:%s", p.symName(sym))
+			}
 		}
 		cantReuse := false
 		var reason string
