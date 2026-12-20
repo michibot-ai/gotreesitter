@@ -123,8 +123,10 @@ type sbCand struct {
 	posGSS, posLex, posCfg bool
 	posGlob, posCache      bool
 	// Strict creation-event association: candidate heap handle is joined to
-	// a relation row (same handle, symbol, start, earlier parse) and that
-	// relation's origin. Ambiguous or missing links are not exact.
+	// a relation row (same handle, symbol, start, earlier parse, adopted, and
+	// the same per-slot allocation generation) and that relation's origin.
+	// Ambiguous, missing, stale-generation, or unknown-generation links are
+	// not exact.
 	strictStatus          string
 	strictOriginID        int
 	strictRelParseID      int
@@ -133,6 +135,11 @@ type sbCand struct {
 	strictGSS, strictLex  bool
 	strictCfg, strictGlob bool
 	strictCache           bool
+	strictCandGen         uint64
+	strictRelGen          uint64
+	strictGenMismatch     bool
+	strictUnknown         bool
+	strictNonAdopted      bool
 }
 
 type sbPosRel struct {
@@ -172,6 +179,7 @@ type sbRelation struct {
 	childCount   int
 	start        uint32
 	adopted      bool
+	slotGen      uint64
 }
 
 type sbReuseObs struct {
@@ -242,6 +250,8 @@ type sbState struct {
 	originAtPosAll   map[uint32]int
 	originsAtPos     map[uint32][]int
 	relByHandle      map[Handle][]int
+	slotGen          map[uint32]uint64
+	slotSeq          uint64
 	posRels          []sbPosRel
 	posRelSeen       map[string]bool
 	cands            []*sbCand
@@ -273,6 +283,7 @@ var sb = sbState{
 	originAtPosAll: map[uint32]int{},
 	originsAtPos:   map[uint32][]int{},
 	relByHandle:    map[Handle][]int{},
+	slotGen:        map[uint32]uint64{},
 	posRelSeen:     map[string]bool{},
 	handledAdopted: map[int]map[Handle]bool{},
 }
@@ -292,12 +303,33 @@ func SBReset() {
 		originAtPosAll: map[uint32]int{},
 		originsAtPos:   map[uint32][]int{},
 		relByHandle:    map[Handle][]int{},
+		slotGen:        map[uint32]uint64{},
 		posRelSeen:     map[string]bool{},
 		handledAdopted: map[int]map[Handle]bool{},
 	}
 }
 
-func SBEnable(on bool)           { sb.on = on; sbOn = on }
+func SBEnable(on bool) { sb.on = on; sbOn = on }
+
+// sbSlotAllocated advances the allocation generation of a heap record slot.
+// It is called from Store.claim and Store.claimEdit, which cover fresh claims,
+// free-list reuse, editor.addRec/addEdit, setExtra, setSymbol, copyHeapLeaf,
+// shortcut rebuilds and Tree.Edit copies. Inline handles have no slot and keep
+// generation 0 (unknown).
+func sbSlotAllocated(h Handle) {
+	if !sb.on || h&1 != 0 {
+		return
+	}
+	sb.slotSeq++
+	sb.slotGen[uint32(h>>1)] = sb.slotSeq
+}
+
+func sbSlotGeneration(h Handle) uint64 {
+	if h&1 != 0 {
+		return 0
+	}
+	return sb.slotGen[uint32(h>>1)]
+}
 func SBSetRunLabel(label string) { sb.runLabel = label }
 func SBSetProvenance(fork, fixture, goVersion, goos, goarch string) {
 	sb.forkSHA, sb.fixtureSHA, sb.goVersion, sb.goos, sb.goarch = fork, fixture, goVersion, goos, goarch
@@ -895,12 +927,20 @@ func sbClassList(m sbNodeMeta, top bool, errChildOfTop bool) (string, bool, bool
 
 func (sb *sbState) sbResolveStrict(c *sbCand, h Handle, sym Symbol, start uint32) {
 	c.strictStatus = "strict-no-link"
+	gen := sbSlotGeneration(h)
+	c.strictCandGen = gen
+	if gen == 0 {
+		c.strictStatus = "strict-unknown"
+		c.strictUnknown = true
+		return
+	}
 	type key struct {
 		parseID  int
 		originID int
 	}
 	seen := map[key]bool{}
 	var rels []sbRelation
+	sawUnknown := false
 	for _, ri := range sb.relByHandle[h] {
 		if ri < 0 || ri >= len(sb.relations) {
 			continue
@@ -913,6 +953,18 @@ func (sb *sbState) sbResolveStrict(c *sbCand, h Handle, sym Symbol, start uint32
 		if o == nil || o.parseID != r.parseID || o.position.bytes != start {
 			continue
 		}
+		if !r.adopted {
+			c.strictNonAdopted = true
+			continue
+		}
+		if r.slotGen == 0 {
+			sawUnknown = true
+			continue
+		}
+		if r.slotGen != gen {
+			c.strictGenMismatch = true
+			continue
+		}
 		k := key{r.parseID, r.originID}
 		if seen[k] {
 			continue
@@ -922,11 +974,16 @@ func (sb *sbState) sbResolveStrict(c *sbCand, h Handle, sym Symbol, start uint32
 	}
 	switch len(rels) {
 	case 0:
+		if sawUnknown {
+			c.strictStatus = "strict-unknown"
+			c.strictUnknown = true
+		}
 		return
 	case 1:
 		c.strictStatus = "strict-unique"
 		c.strictOriginID = rels[0].originID
 		c.strictRelParseID = rels[0].parseID
+		c.strictRelGen = rels[0].slotGen
 	default:
 		c.strictStatus = "strict-ambiguous"
 	}
@@ -1233,7 +1290,11 @@ func (p *Parser) sbAdvance(version int, allowReuse bool, state uint16, position 
 		}
 		// Position-set upper bound: compare against every pre-existing origin
 		// at this start position and retain every exact (candidate, origin)
-		// relation. Once a candidate has a witness, later live advances skip it.
+		// relation observed on the live snapshot where this candidate first
+		// obtained an exact witness. Candidate existence/bytes union only need
+		// one witness, so later live advances skip this candidate; the relation
+		// TSV is therefore deliberately first-witness scope, not all-live-pair
+		// cardinality.
 		if !c.posExact {
 			c.posOriginTried = len(oids)
 			c.posSemanticMatches = 0
@@ -1413,6 +1474,7 @@ func (p *Parser) sbLeafCreated(h Handle, sym Symbol, padding, size Length, looka
 		state:        state,
 		flags:        relFlags,
 		start:        start,
+		slotGen:      sbSlotGeneration(h),
 	}
 	sb.relations = append(sb.relations, r)
 	sb.relByHandle[h] = append(sb.relByHandle[h], len(sb.relations)-1)
@@ -1503,6 +1565,7 @@ func (p *Parser) sbNodeCreated(h Handle, sym Symbol, children []Handle, producti
 	} else {
 		r.start = start
 	}
+	r.slotGen = sbSlotGeneration(h)
 	sb.relations = append(sb.relations, r)
 	sb.relByHandle[h] = append(sb.relByHandle[h], len(sb.relations)-1)
 	sb.storedBytes += 96
@@ -1612,6 +1675,8 @@ func SBDumpCandidates(w io.Writer) {
 		"origin_lex_state", "origin_ext_lex_state", "origin_lookahead_present", "origin_cp_incomplete", "origin_capture_ns",
 		"strict_status", "strict_origin_id", "strict_rel_parse_id", "strict_exact", "strict_protected_equal",
 		"strict_gss_match", "strict_lex_match", "strict_cfg_match", "strict_glob_match", "strict_cache_match",
+		"strict_candidate_generation", "strict_relation_generation", "strict_generation_match",
+		"strict_unknown", "strict_generation_mismatch", "strict_non_adopted",
 		"pos_exact", "pos_match_count", "pos_origin_tried", "pos_semantic_matches", "pos_exact_origin_id", "pos_exact_origin_parse_id",
 		"pos_protected_equal", "pos_gss_match", "pos_lex_match", "pos_cfg_match", "pos_glob_match", "pos_cache_match",
 	}...)
@@ -1656,6 +1721,9 @@ func SBDumpCandidates(w io.Writer) {
 			fmt.Sprint(oLexState), fmt.Sprint(oExtLexState), fmt.Sprint(oLook), fmt.Sprint(oCP), fmt.Sprint(oCapNs),
 			c.strictStatus, fmt.Sprint(c.strictOriginID), fmt.Sprint(c.strictRelParseID), fmt.Sprint(c.strictExact), fmt.Sprint(c.strictProtectedEqual),
 			fmt.Sprint(c.strictGSS), fmt.Sprint(c.strictLex), fmt.Sprint(c.strictCfg), fmt.Sprint(c.strictGlob), fmt.Sprint(c.strictCache),
+			fmt.Sprint(c.strictCandGen), fmt.Sprint(c.strictRelGen),
+			fmt.Sprint(c.strictStatus == "strict-unique" && c.strictCandGen != 0 && c.strictCandGen == c.strictRelGen),
+			fmt.Sprint(c.strictUnknown), fmt.Sprint(c.strictGenMismatch), fmt.Sprint(c.strictNonAdopted),
 			fmt.Sprint(c.posExact), fmt.Sprint(c.posMatchCount), fmt.Sprint(c.posOriginTried), fmt.Sprint(c.posSemanticMatches),
 			fmt.Sprint(c.posExactOriginID), fmt.Sprint(c.posExactOriginParseID), fmt.Sprint(c.posProtectedEqual),
 			fmt.Sprint(c.posGSS), fmt.Sprint(c.posLex), fmt.Sprint(c.posCfg), fmt.Sprint(c.posGlob), fmt.Sprint(c.posCache),
@@ -1671,14 +1739,14 @@ func SBDumpCandidates(w io.Writer) {
 func SBDumpRelations(w io.Writer) {
 	cols := append(sbProvHeader(), []string{
 		"relation_id", "parse_id", "run", "origin_id", "handle", "kind", "symbol", "symbol_id", "start", "padding_bytes", "size_bytes",
-		"lookahead_bytes", "state", "flags", "child_count", "adopted",
+		"lookahead_bytes", "state", "flags", "child_count", "adopted", "slot_generation",
 	}...)
 	fmt.Fprintln(w, strings.Join(cols, "	"))
 	for _, r := range sb.relations {
 		row := append(sbProvPrefix(r.run), []string{
 			fmt.Sprint(r.id), fmt.Sprint(r.parseID), r.run, fmt.Sprint(r.originID), fmt.Sprintf("%x", uint64(r.handle)), r.kind,
 			r.symName, fmt.Sprint(r.symbol), fmt.Sprint(r.start), fmt.Sprint(r.paddingBytes), fmt.Sprint(r.sizeBytes),
-			fmt.Sprint(r.lookahead), fmt.Sprint(r.state), fmt.Sprint(r.flags), fmt.Sprint(r.childCount), fmt.Sprint(r.adopted),
+			fmt.Sprint(r.lookahead), fmt.Sprint(r.state), fmt.Sprint(r.flags), fmt.Sprint(r.childCount), fmt.Sprint(r.adopted), fmt.Sprint(r.slotGen),
 		}...)
 		fmt.Fprintln(w, strings.Join(row, "	"))
 	}
@@ -1689,6 +1757,7 @@ func SBDumpStrictAssociation(w io.Writer) {
 		"candidate_id", "parse_id", "run", "handle", "symbol", "symbol_id", "start", "end", "total_bytes",
 		"strict_status", "strict_origin_id", "strict_rel_parse_id", "origin_pos", "origin_parse_id", "origin_state",
 		"strict_protected_equal", "strict_gss_match", "strict_lex_match", "strict_cfg_match", "strict_glob_match", "strict_cache_match", "strict_exact",
+		"candidate_generation", "relation_generation", "generation_match", "strict_unknown", "generation_mismatch", "non_adopted_match_rejected",
 	}...)
 	fmt.Fprintln(w, strings.Join(cols, "\t"))
 	for _, c := range sb.cands {
@@ -1701,6 +1770,9 @@ func SBDumpStrictAssociation(w io.Writer) {
 			fmt.Sprint(c.start), fmt.Sprint(c.end), fmt.Sprint(c.totalBytes),
 			c.strictStatus, fmt.Sprint(c.strictOriginID), fmt.Sprint(c.strictRelParseID), fmt.Sprint(origPos), fmt.Sprint(origParse), fmt.Sprint(origState),
 			fmt.Sprint(c.strictProtectedEqual), fmt.Sprint(c.strictGSS), fmt.Sprint(c.strictLex), fmt.Sprint(c.strictCfg), fmt.Sprint(c.strictGlob), fmt.Sprint(c.strictCache), fmt.Sprint(c.strictExact),
+			fmt.Sprint(c.strictCandGen), fmt.Sprint(c.strictRelGen),
+			fmt.Sprint(c.strictStatus == "strict-unique" && c.strictCandGen != 0 && c.strictCandGen == c.strictRelGen),
+			fmt.Sprint(c.strictUnknown), fmt.Sprint(c.strictGenMismatch), fmt.Sprint(c.strictNonAdopted),
 		}...)
 		fmt.Fprintln(w, strings.Join(row, "\t"))
 	}
@@ -1710,9 +1782,9 @@ func SBDumpPositionExactRelations(w io.Writer) {
 	cols := append(sbProvHeader(), []string{
 		"candidate_id", "parse_id", "run", "candidate_symbol", "candidate_symbol_id", "start", "end",
 		"origin_id", "origin_parse_id", "origin_pos", "origin_state", "protected_equal", "protected_diff_bytes", "source_map",
-		"gss_match", "lex_match", "cfg_match", "glob_match", "cache_match", "is_strict_origin",
+		"gss_match", "lex_match", "cfg_match", "glob_match", "cache_match", "is_strict_origin", "relation_scope",
 	}...)
-	fmt.Fprintln(w, strings.Join(cols, "\t"))
+	fmt.Fprintln(w, strings.Join(cols, "	"))
 	for _, r := range sb.posRels {
 		run := ""
 		if ps := sb.parseByID[r.parseID]; ps != nil {
@@ -1723,6 +1795,7 @@ func SBDumpPositionExactRelations(w io.Writer) {
 			fmt.Sprint(r.originID), fmt.Sprint(r.originParseID), fmt.Sprint(r.originPos), fmt.Sprint(r.originState),
 			fmt.Sprint(r.protectedEqual), fmt.Sprint(r.protectedDiff), r.sourceMap,
 			fmt.Sprint(r.gss), fmt.Sprint(r.lex), fmt.Sprint(r.cfg), fmt.Sprint(r.glob), fmt.Sprint(r.cache), fmt.Sprint(r.strict),
+			"first-exact-witness-live-snapshot",
 		}...)
 		fmt.Fprintln(w, strings.Join(row, "\t"))
 	}
@@ -1800,7 +1873,7 @@ func SBDumpSummary(w io.Writer) {
 		var candSel, candExact, candEligible, candOriginValid, candProtEq int
 		var bytesSel, bytesExact, bytesEligible uint64
 		var gssN, lexN, cfgN, globN, sentinel int
-		var posExactN, posMultiN, strictUniqueN, strictAmbigN, strictNoLinkN, strictExactN int
+		var posExactN, posMultiN, strictUniqueN, strictAmbigN, strictNoLinkN, strictUnknownN, strictMismatchN, strictNonAdoptedN, strictExactN int
 		var bytesPos, bytesStrict uint64
 		var parseCands []*sbCand
 		originsExact := map[int]bool{}
@@ -1860,8 +1933,16 @@ func SBDumpSummary(w io.Writer) {
 				}
 			case "strict-ambiguous":
 				strictAmbigN++
+			case "strict-unknown":
+				strictUnknownN++
 			default:
 				strictNoLinkN++
+			}
+			if c.strictGenMismatch {
+				strictMismatchN++
+			}
+			if c.strictNonAdopted {
+				strictNonAdoptedN++
 			}
 			_ = sentinel
 		}
@@ -1880,10 +1961,10 @@ func SBDumpSummary(w io.Writer) {
 			ps.shifts, ps.reductions, ps.lexCalls, ps.reusedNodes, ps.reusedBytes, ps.finished, ps.hasError)
 		fmt.Fprintf(w, "SBCAND_SUMMARY parse_id=%d run=%s candidates=%d candidate_bytes=%d origin_valid=%d protected_equal=%d gss_match=%d lexer_scanner_match=%d config_match=%d global_match=%d exact_match=%d exact_sum_bytes=%d exact_union_bytes=%d exact_distinct_ranges=%d exact_distinct_origins=%d eligible=%d eligible_sum_bytes=%d\n",
 			ps.id, ps.run, candSel, bytesSel, candOriginValid, candProtEq, gssN, lexN, cfgN, globN, candExact, bytesExact, exactUnion, exactRanges, len(originsExact), candEligible, bytesEligible)
-		fmt.Fprintf(w, "SBPOSITION_SUMMARY parse_id=%d run=%s pos_exact=%d pos_exact_sum_bytes=%d pos_exact_union_bytes=%d pos_exact_distinct_ranges=%d pos_exact_distinct_origins=%d pos_multi_match_candidates=%d pos_exact_relations=%d\n",
+		fmt.Fprintf(w, "SBPOSITION_SUMMARY parse_id=%d run=%s pos_exact=%d pos_exact_sum_bytes=%d pos_exact_union_bytes=%d pos_exact_distinct_ranges=%d pos_exact_distinct_origins=%d pos_multi_match_candidates=%d pos_exact_relations=%d pos_relation_scope=first-exact-witness-live-snapshot\n",
 			ps.id, ps.run, posExactN, bytesPos, posUnion, posRanges, len(posOrigins), posMultiN, posRelN)
-		fmt.Fprintf(w, "SBSTRICT_SUMMARY parse_id=%d run=%s candidates=%d strict_unique=%d strict_ambiguous=%d strict_no_link=%d strict_exact=%d strict_exact_sum_bytes=%d strict_exact_union_bytes=%d strict_exact_distinct_ranges=%d strict_exact_distinct_origins=%d\n",
-			ps.id, ps.run, candSel, strictUniqueN, strictAmbigN, strictNoLinkN, strictExactN, bytesStrict, strictUnion, strictRanges, len(strictOrigins))
+		fmt.Fprintf(w, "SBSTRICT_SUMMARY parse_id=%d run=%s candidates=%d strict_unique=%d strict_ambiguous=%d strict_no_link=%d strict_unknown=%d strict_generation_mismatch=%d strict_non_adopted=%d strict_exact=%d strict_exact_sum_bytes=%d strict_exact_union_bytes=%d strict_exact_distinct_ranges=%d strict_exact_distinct_origins=%d\n",
+			ps.id, ps.run, candSel, strictUniqueN, strictAmbigN, strictNoLinkN, strictUnknownN, strictMismatchN, strictNonAdoptedN, strictExactN, bytesStrict, strictUnion, strictRanges, len(strictOrigins))
 	}
 	// Global aggregate.
 	var cN, eN, elN, peN, seN int

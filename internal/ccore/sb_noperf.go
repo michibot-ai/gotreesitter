@@ -27,6 +27,7 @@ func SBDumpPositionExactRelations(io.Writer)                 {}
 func SBDumpSummary(io.Writer)                                {}
 func SBDumpDebug(io.Writer)                                  {}
 func SBMemoryEstimate() int                                  { return 0 }
+func sbSlotAllocated(Handle)                                 {}
 
 func (p *Parser) sbParseBegin(old Handle, src []byte) {}
 func (p *Parser) sbParseEnd()                         {}

@@ -902,7 +902,11 @@ func (s *Store) claimEdit() Handle {
 	idx := s.claimEditIdx()
 	*s.recAt(idx) = rec{}
 	*s.recMetaAt(idx) = recMeta{}
-	return Handle(idx) << 1
+	h := Handle(idx) << 1
+	if sbOn {
+		sbSlotAllocated(h)
+	}
+	return h
 }
 
 func (s *Store) claimEditIdx() uint32 {

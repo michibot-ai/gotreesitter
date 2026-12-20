@@ -57,9 +57,17 @@ func (s *Store) claim() Handle {
 				c.limitPanic("record index limit reached")
 			}
 			cur.recSlot++
-			return Handle(idx) << 1
+			h := Handle(idx) << 1
+			if sbOn {
+				sbSlotAllocated(h)
+			}
+			return h
 		}
-		return Handle(s.bumpRec(cur)) << 1
+		h := Handle(s.bumpRec(cur)) << 1
+		if sbOn {
+			sbSlotAllocated(h)
+		}
+		return h
 	}
 	var idx uint32
 	if idx = c.freeRec; idx != 0 {
@@ -89,7 +97,11 @@ func (s *Store) claim() Handle {
 	}
 	*s.recAt(idx) = rec{flags: heapNew}
 	*s.recMetaAt(idx) = recMeta{}
-	return Handle(idx) << 1
+	h := Handle(idx) << 1
+	if sbOn {
+		sbSlotAllocated(h)
+	}
+	return h
 }
 
 // fill sets the record that claim gave out.
